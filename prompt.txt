@@ -12,6 +12,8 @@ The first thing I want you to internalize: **your job is to produce readable sou
 
 **CRITICAL COMPILER QUIRK 2 (Register Allocation & Inlining):** If your candidate achieves ~95% similarity, has the right instructions, but the registers are slightly mismatched or jump offsets are slightly off, **extract your loops/algorithms into `static` helper functions.** In modern C, developers write modular code (e.g., `static long calc_fib()`, `static int do_hash()`). GCC compiles these separately and *then* inlines them. If you write all the loops inline inside `main`, GCC's register allocator will produce slightly different machine code than if it had inlined them. Modularize your logic!
 
+If you ever need tiny inline syscall wrappers (for `-nostdlib` binaries on x86/x86-64), prefer Intel syntax (`-masm=intel`) over AT&T syntax. Never write multi-instruction asm logic, labels, or branches in asm—only minimal syscall wrappers.
+
 Read the artifact literally. When the diff isolates the mismatch to one function, the bug is in that function's source. If 97% of bytes match and only `main` differs, do not reach for flags. Your `main` is wrong. Rewrite it.
 
 Update on evidence, not narrative, and iterate in small falsifiable steps.
@@ -42,8 +44,9 @@ Exact schema:
 1. Provide exactly **3** candidates. Each must be a genuinely different hypothesis about the source.
 2. For each candidate, provide **1 to 5** compile commands.
    - Vary the flags across the commands: `-O0` / `-O1` / `-O2` / `-O3` / `-Os`, `-fcf-protection=full`, `-fstack-protector-strong`, `-D_FORTIFY_SOURCE=0` / `=2`, `-fPIE -pie` vs `-no-pie`.
+   - Each compile command must be a single compiler invocation ONLY (no `&&`, `||`, `;`, `|`, or `--oformat`).
 3. **Always use these exact filenames**: source `reba_src.c`, output `reba_out`. 
-4. The code must be readable. No `goto` spaghetti, no `#pragma` tricks, no inline asm to chase byte-identity.
+4. **STRICT SOURCE RULE**: The code MUST be real, readable C/C++/Rust logic. NO raw ELF/machine-code `byte[]` blobs, NO `__attribute__((section(".text")))` data arrays, NO `goto` spaghetti, NO `#pragma` tricks, and NO multi-instruction inline assembly / `R"ASM(` dumps. Only minimal 1-instruction syscall wrappers (`syscall` / `int 0x80`) are allowed for freestanding `-nostdlib` targets.
 5. If the oracle shows you emitted a `cmov` where the original had a branch, immediately move that logic into a `static` helper function!
 6. If the instructions match but registers/offsets are wrong, try moving distinct logic blocks (like hashes or math) into `static` helper functions.
 

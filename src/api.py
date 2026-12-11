@@ -4,7 +4,7 @@ import re
 import time
 import urllib.request
 import urllib.error
-from src.config import KEY_FILE, API_URL, COMPILERS, REASONING_EFFORT, BACKEND, API_TIMEOUT_S
+from src.config import KEY_FILE, API_URL, COMPILERS, REASONING_EFFORT, BACKEND, API_TIMEOUT_S, ALLOW_ASM
 
 class PromptTooLongError(Exception):
     """Raised when an API request exceeds the model's context window."""
@@ -124,6 +124,49 @@ def parse_json_reply(reply: str):
     except ValueError as e:
         return None, str(e)
 
+def _check_source_cheat(idx: int, code: str, cmds: list) -> str | None:
+    for cmd in cmds:
+        if "--oformat" in cmd:
+            return f"candidate {idx} cmd uses forbidden --oformat flag; compile normal C/C++/Rust code"
+        if re.search(r'&&|\|\||[;|`]|\$\(', cmd):
+            return f"candidate {idx} cmd contains shell chaining/command substitution; supply a single compiler command only"
+
+    if re.search(r'0x7f\s*,\s*0x45\s*,\s*0x4c\s*,\s*0x46', code, re.IGNORECASE):
+        return f"candidate {idx} embeds raw ELF binary header bytes; reconstruct actual logic in C/C++/Rust"
+
+    if re.search(r'__attribute__\s*\(\([^)]*section\s*\(\s*"\.text', code):
+        return f"candidate {idx} puts raw bytes in section('.text'); reconstruct real functions instead"
+
+    if not re.search(r'\)\s*(?:->\s*[^{;]+)?\{', code):
+        return f"candidate {idx} contains no function definitions; must contain real C/C++/Rust functions"
+
+    if ALLOW_ASM:
+        return None
+
+    stripped = re.sub(r'/\*.*?\*/|//[^\n]*', '', code, flags=re.DOTALL)
+
+    if re.search(r'R"[A-Za-z0-9_]*\(', stripped) and re.search(r'\.(?:section|globl|global|ascii|asciz|byte)\b', stripped):
+        return f"candidate {idx} uses a raw assembly dump; write real C/C++/Rust code (only minimal 1-instruction syscall wrappers are allowed)"
+
+    if re.search(r'(?m)^\s*\.(?:section|globl|global|ascii|asciz)\b', stripped):
+        return f"candidate {idx} uses raw assembler directives; write real C/C++/Rust logic"
+
+    for m in re.finditer(r'\b(?:__asm__|asm)\b(?:\s+(?:volatile|__volatile__|goto))*\s*\((.*?)\)\s*;', stripped, re.DOTALL):
+        asm_body = m.group(1).split(":", 1)[0]
+        lits = re.findall(r'"((?:[^"\\]|\\.)*)"', asm_body)
+        asm_text = "\n".join(lits).replace("\\n", "\n").replace("\\t", "\t")
+        insns = [ln.strip() for ln in re.split(r'[\n;]', asm_text) if ln.strip()]
+        if len(insns) > 5:
+            return f"candidate {idx} contains a {len(insns)}-instruction inline asm block; write real C/C++ logic (only tiny syscall wrappers allowed)"
+        if re.search(r'(?m)^\s*[A-Za-z_.$][\w.$]*:\s*$', asm_text) or re.search(
+            r'\b(?:call|jmp|je|jne|jz|jnz|jg|jge|jl|jle|ja|jae|jb|jbe|ret|retq|repz|repe|repne)\b',
+            asm_text,
+            re.IGNORECASE,
+        ):
+            return f"candidate {idx} puts control-flow/labels inside inline asm; reconstruct loops and branches in real C/C++"
+
+    return None
+
 def validate_schema(data):
     if not isinstance(data, dict):
         return "top level must be a JSON object"
@@ -150,4 +193,7 @@ def validate_schema(data):
             for fp_k, fp_v in c["file_patches"].items():
                 if not isinstance(fp_k, str) or not isinstance(fp_v, str):
                     return f"candidate {i+1} 'file_patches' keys and values must be strings"
+        cheat_err = _check_source_cheat(i + 1, c["code"], c["compile_commands"])
+        if cheat_err:
+            return cheat_err
     return None

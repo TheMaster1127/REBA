@@ -15,6 +15,7 @@ CHECKPOINTS_BASE    = BASE / ".reba_checkpoints"
 # Backend Profile ("deepseek" by default, or "ollama" via --local / REBA_BACKEND=ollama)
 DEFAULT_BACKEND     = "deepseek"
 BACKEND             = os.environ.get("REBA_BACKEND", DEFAULT_BACKEND).strip().lower()
+ALLOW_ASM           = os.environ.get("REBA_ALLOW_ASM", "0") == "1"
 
 if BACKEND == "ollama":
     API_URL             = os.environ.get("REBA_API_URL", "http://127.0.0.1:11434/v1/chat/completions")
