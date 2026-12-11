@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 # Paths
@@ -11,9 +12,30 @@ OUT_DIR             = BASE / ".reba_outputs"
 HISTORY_BASE        = BASE / ".reba_history"
 CHECKPOINTS_BASE    = BASE / ".reba_checkpoints"
 
-# AI & API Configuration
-API_URL             = "https://api.deepseek.com/chat/completions"
-MODEL               = "deepseek-flash"   # "deepseek-flash" or "deepseek-v4-pro"
+# Backend Profile ("deepseek" by default, or "ollama" via --local / REBA_BACKEND=ollama)
+DEFAULT_BACKEND     = "deepseek"
+BACKEND             = os.environ.get("REBA_BACKEND", DEFAULT_BACKEND).strip().lower()
+
+if BACKEND == "ollama":
+    API_URL             = os.environ.get("REBA_API_URL", "http://127.0.0.1:11434/v1/chat/completions")
+    DEFAULT_MODEL       = "qwen-deep"
+    REASONING_EFFORT    = "low"          # "off", "low", "high", "xhigh"
+    MAX_ANALYSIS_BYTES  = 120_000        # Triggers chunking above 120KB
+    MAX_CHUNK_BYTES     = 32_000         # Fits comfortably in 16k-24k local context
+    MAX_FUNCS_PER_CHUNK = 5
+    CHUNKS_PREVIEW_BYTES = 15_000
+    API_TIMEOUT_S       = 1000
+else:
+    API_URL             = os.environ.get("REBA_API_URL", "https://api.deepseek.com/chat/completions")
+    DEFAULT_MODEL       = "deepseek-flash"   # "deepseek-flash" or "deepseek-v4-pro"
+    REASONING_EFFORT    = None
+    MAX_ANALYSIS_BYTES  = 500_000        # Triggers chunking above 500KB
+    MAX_CHUNK_BYTES     = 150_000        # Bytes per helper chunk
+    MAX_FUNCS_PER_CHUNK = 15             # Max functions per chunk
+    CHUNKS_PREVIEW_BYTES = 80_000
+    API_TIMEOUT_S       = 400
+
+MODEL               = os.environ.get("REBA_MODEL", DEFAULT_MODEL)
 COMPILERS           = ("gcc", "g++", "clang", "clang++", "cc", "rustc")
 
 # Pre-Flight Feasibility Thresholds
@@ -21,10 +43,7 @@ MAX_FUNC_DISASM_BYTES   = 350_000        # Max single-function assembly (~80k to
 MAX_FUNC_DECOMP_BYTES   = 120_000        # Max single-function decompiled C (~3,000 lines of C)
 MAX_TOTAL_ANALYSIS_CAP  = 3_000_000      # 3MB hard analysis ceiling
 
-# Chunking & Retry Settings
-MAX_ANALYSIS_BYTES  = 500_000            # Triggers chunking above 500KB
-MAX_CHUNK_BYTES     = 150_000            # Bytes per helper chunk
-MAX_FUNCS_PER_CHUNK = 15                 # Max functions per chunk
+# Retry & Sandbox Settings
 CHUNK_MAX_ATTEMPTS  = 5                  # Compiler error retry budget
 MAX_HISTORY         = 8
 MAX_ITERATIONS      = 10                 # Root verification attempts

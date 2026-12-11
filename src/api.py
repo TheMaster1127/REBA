@@ -4,9 +4,19 @@ import re
 import time
 import urllib.request
 import urllib.error
-from src.config import KEY_FILE, API_URL, COMPILERS
+from src.config import KEY_FILE, API_URL, COMPILERS, REASONING_EFFORT, BACKEND, API_TIMEOUT_S
+
+class PromptTooLongError(Exception):
+    """Raised when an API request exceeds the model's context window."""
+    pass
 
 def load_key():
+    if BACKEND == "ollama":
+        if KEY_FILE.exists():
+            k = KEY_FILE.read_text().strip()
+            if k:
+                return k
+        return "ollama"
     if not KEY_FILE.exists():
         sys.exit(f"error: {KEY_FILE} not found")
     k = KEY_FILE.read_text().strip()
@@ -16,20 +26,29 @@ def load_key():
 
 def chat_with_payload(api_key: str, payload: dict) -> dict:
     """Executes API call with automatic backoff retries on transient network or server blips."""
+    req_payload = dict(payload)
+    if REASONING_EFFORT and ("127.0.0.1" in API_URL or "localhost" in API_URL):
+        req_payload.setdefault("reasoning_effort", REASONING_EFFORT)
+
     delays = [5, 10, 20, 40, 60]
     for attempt in range(len(delays) + 1):
         req = urllib.request.Request(
             API_URL,
-            data=json.dumps(payload).encode(),
+            data=json.dumps(req_payload).encode(),
             headers={"Content-Type": "application/json",
                      "Authorization": f"Bearer {api_key}"},
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=400) as r:
+            with urllib.request.urlopen(req, timeout=API_TIMEOUT_S) as r:
                 return json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
             body = e.read().decode(errors='replace')
+            if e.code == 400 and ("context length" in body.lower() or "too long" in body.lower()):
+                raise PromptTooLongError(body)
+            if e.code == 400 and "reasoning_effort" in req_payload and "reasoning_effort" in body.lower():
+                req_payload.pop("reasoning_effort", None)
+                continue
             if e.code in (429, 500, 502, 503, 504) and attempt < len(delays):
                 wait = delays[attempt]
                 print(f"[!] API HTTP {e.code}, retrying in {wait}s...", flush=True)
@@ -44,22 +63,65 @@ def chat_with_payload(api_key: str, payload: dict) -> dict:
                 continue
             sys.exit(f"connection error after retries: {e}")
 
-def parse_json_reply(reply: str):
-    text = reply.strip()
+def _repair_json_escapes(s: str) -> str:
+    """Converts C/Python string escapes (\\x00, \\v, \\a, \\e, \\') into strict RFC 8259 JSON escapes."""
+    def _repl(m):
+        seq = m.group(1)
+        if seq in ('"', '\\', '/', 'b', 'f', 'n', 'r', 't'):
+            return '\\' + seq
+        if seq.startswith('u') and len(seq) == 5:
+            return '\\' + seq
+        if seq.startswith('x') and len(seq) == 3:
+            return '\\u00' + seq[1:].lower()
+        if seq == 'v':
+            return '\\u000b'
+        if seq == 'a':
+            return '\\u0007'
+        if seq == 'e':
+            return '\\u001b'
+        if seq == "'":
+            return "'"
+        if seq.isdigit():
+            val = int(seq, 8) & 0xFF
+            return f'\\u{val:04x}'
+        return '\\\\' + seq
+
+    return re.sub(
+        r'\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|[0-7]{1,3}|.)',
+        _repl,
+        s,
+        flags=re.DOTALL,
+    )
+
+def _try_load_json(candidate: str):
     try:
-        return json.loads(text), None
-    except json.JSONDecodeError:
-        pass
+        return json.loads(candidate), None
+    except json.JSONDecodeError as orig_err:
+        repaired = _repair_json_escapes(candidate)
+        if repaired != candidate:
+            try:
+                return json.loads(repaired), None
+            except json.JSONDecodeError:
+                pass
+        return None, str(orig_err)
+
+def parse_json_reply(reply: str):
+    text = re.sub(r"<think>.*?</think>", "", reply, flags=re.DOTALL).strip()
+
+    parsed, err = _try_load_json(text)
+    if parsed is not None:
+        return parsed, None
+
     for block in re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL):
-        try:
-            return json.loads(block), None
-        except json.JSONDecodeError:
-            continue
+        parsed, _ = _try_load_json(block)
+        if parsed is not None:
+            return parsed, None
+
     try:
         first = text.index("{")
         last  = text.rindex("}")
-        return json.loads(text[first:last + 1]), None
-    except (ValueError, json.JSONDecodeError) as e:
+        return _try_load_json(text[first:last + 1])
+    except ValueError as e:
         return None, str(e)
 
 def validate_schema(data):

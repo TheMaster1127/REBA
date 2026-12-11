@@ -41,8 +41,14 @@ def build_tester_context(analysis_text: str, decomp_text: str) -> str:
     str_lines = [l for l in analysis_text.splitlines() if re.match(r'^\[0x[0-9a-fA-F]+\]', l)]
     if str_lines:
         parts.append("=== STRINGS ===\n" + "\n".join(str_lines[:250]))
+
+    m_hex = re.search(r'\[ DATA / RODATA HEX \]\s*\n(.*?)(?=\n(?:[0-9a-fA-F]+:|Disassembly of section |\Z))', analysis_text, re.DOTALL)
+    if m_hex and m_hex.group(1).strip():
+        parts.append("=== DATA / RODATA HEX ===\n" + m_hex.group(1).strip())
         
     m_text = re.search(r'(Disassembly of section \.text:.*?)(?=\nDisassembly of section |\Z)', analysis_text, re.DOTALL)
+    if not m_text:
+        m_text = re.search(r'(Disassembly of section [^\n]+:.*?)(?=\nDisassembly of section |\Z)', analysis_text, re.DOTALL)
     if m_text:
         text_lines = m_text.group(1).splitlines()[:1200]
         parts.append("=== .TEXT DISASSEMBLY ===\n" + "\n".join(text_lines))
@@ -59,15 +65,17 @@ def request_adversarial_tests(api_key: str, tester_context: str, session: Sessio
         why = "Generating Stage 1 exhaustive adversarial test suite from full binary logic"
         user_prompt = (
             "You are an adversarial testing engineer.\n"
-            "Analyze the FULL program logic below (strings, .text assembly, and Kuna decompiled C).\n"
+            "Analyze the FULL program logic below (strings, DATA/RODATA hex, .text assembly, and Kuna decompiled C).\n"
             "Craft an EXHAUSTIVE test suite that achieves 100% branch coverage.\n"
             "Rules:\n"
             "- Do NOT stop at 10-12 tests if the binary has multiple modes or switch cases!\n"
             "- Test EVERY subcommand/mode, EVERY individual switch case (e.g. 0,1,2,3,4,5,6,7 AND -1,-2,8,INT_MIN,INT_MAX).\n"
             "- Test EVERY error exit (missing args, invalid mode, missing files like /nonexistent, valid files like /dev/null).\n"
             "- Test boundary math (0, 1, overflows, division by zero, negative numbers).\n"
+            "- Decode hardcoded little-endian constants or XOR tables from DATA / RODATA HEX and include the EXACT winning/secret input(s)!\n"
             "- If the binary reads stdin, craft valid AND invalid multi-line stdin sequences.\n"
             "- NEVER test /proc/self/* paths (e.g. /proc/self/cmdline, /proc/self/exe, /proc/self/maps).\n"
+            "- Use valid JSON escapes ONLY (\\u0000 instead of \\x00, \\u000b instead of \\v).\n"
             "Output as many tests as needed (e.g., 20 to 60+ tests for multi-mode binaries).\n"
             "Reply ONLY with a JSON object:\n"
             "{\n"
@@ -93,8 +101,9 @@ def request_adversarial_tests(api_key: str, tester_context: str, session: Sessio
             "- Negative values passed to unsigned/switch bounds (e.g. -2, -5, -100, INT_MIN)\n"
             "- 64-bit integer overflows (LONG_MAX + 1, LONG_MIN - 1, LONG_MIN / -1)\n"
             "- Malformed strings, partial numeric strings (12abc), leading zeros/signs (+005, -0)\n"
-            "- Weird whitespace, embedded nulls, Unicode, empty strings, extreme lengths\n"
-            "- NEVER test /proc/self/* paths.\n"
+            "- Weird whitespace, embedded nulls (in stdin only, using \\u0000), Unicode, empty strings, long inputs\n"
+            "- NEVER test /proc/self/* paths and NEVER put \\u0000 inside \"args\" (OS argv cannot contain NUL).\n"
+            "- STRICT JSON escapes ONLY: use \\u000b / \\u0000, NEVER \\x0b / \\x00 / \\v.\n"
             "- Any mode, case, or branch not thoroughly tortured in Stage 1.\n"
             "Reply ONLY with a JSON object:\n"
             "{\n"
@@ -104,10 +113,11 @@ def request_adversarial_tests(api_key: str, tester_context: str, session: Sessio
             "}"
         )
 
-    payload = {"model": MODEL, "messages": [{"role": "user", "content": user_prompt}], "stream": False}
+    messages = [{"role": "user", "content": user_prompt}]
     t_total0 = time.time()
     
     for attempt in range(1, 4):
+        payload = {"model": MODEL, "messages": messages, "stream": False}
         session.log_test_gen_request(iter_num, stage, attempt, payload, why)
         t_call0 = time.time()
         resp = chat_with_payload(api_key, payload)
@@ -118,7 +128,13 @@ def request_adversarial_tests(api_key: str, tester_context: str, session: Sessio
         if data and "tests" in data and isinstance(data["tests"], list) and len(data["tests"]) > 0:
             session.log_parsed_tests(iter_num, stage, data["tests"])
             return data["tests"], time.time() - t_total0
-        session.log(f"[!] Stage {stage} test generation JSON parse failed (attempt {attempt}/3), retrying...")
+        session.log(f"[!] Stage {stage} test generation JSON parse failed ({err}) (attempt {attempt}/3), retrying...")
+        messages = [
+            {
+                "role": "user",
+                "content": user_prompt + f"\n\nCRITICAL: Your previous output was invalid JSON ({err}). Use \\u00XX escapes (NEVER \\xXX or \\v) and output valid JSON ONLY.",
+            }
+        ]
 
     session.event(f"ITER_{iter_num:02d}_TESTGEN_FAIL_S{stage}", "Failed to parse JSON test suite after 3 attempts")
     sys.exit(f"error: AI failed to produce valid JSON tests for Stage {stage} after 3 attempts.")
@@ -132,9 +148,12 @@ def run_differential_fuzz(orig_bin: Path, cand_bin: Path, test_cases: list, sand
     jsonl_fp, txt_fp = session.open_test_streams(iter_num, stage, cand_idx)
     try:
         for idx, t in enumerate(test_cases):
-            args = [str(a) for a in t.get("args", [])]
+            # Linux execve argv strings cannot contain NUL bytes
+            args = [str(a).replace("\x00", "") for a in t.get("args", [])]
             stdin_str = t.get("stdin", "")
-            stdin_bytes = stdin_str.encode("utf-8")
+            if not isinstance(stdin_str, str):
+                stdin_str = str(stdin_str)
+            stdin_bytes = stdin_str.encode("utf-8", errors="replace")
             
             r_orig = sandbox.execute(orig_bin, args, stdin_bytes)
             r_cand = sandbox.execute(cand_bin, args, stdin_bytes)

@@ -122,6 +122,25 @@ def _parse_disassembly(out, strict=False):
     return functions, all_insns
 
 
+def _detect_objdump_target(data):
+    if len(data) < 20 or data[:4] != b'\x7fELF':
+        return "objdump", "i386:x86-64", True
+    ei_data = data[5]
+    endian = '<' if ei_data == 1 else '>'
+    e_machine = struct.unpack_from(endian + 'H', data, 18)[0]
+    if e_machine == 3:
+        return "objdump", "i386", True
+    if e_machine == 62:
+        return "objdump", "i386:x86-64", True
+    if e_machine == 40:
+        cmd = "arm-linux-gnueabihf-objdump" if shutil.which("arm-linux-gnueabihf-objdump") else "objdump"
+        return cmd, "arm", False
+    if e_machine == 183:
+        cmd = "aarch64-linux-gnu-objdump" if shutil.which("aarch64-linux-gnu-objdump") else "objdump"
+        return cmd, "aarch64", False
+    return "objdump", "i386:x86-64", True
+
+
 def _raw_disassemble_executable(path):
     try:
         with open(path, 'rb') as f:
@@ -129,16 +148,31 @@ def _raw_disassemble_executable(path):
     except Exception:
         return ""
 
-    if len(data) < 64 or data[:4] != b'\x7fELF':
+    if len(data) < 52 or data[:4] != b'\x7fELF':
         return ""
-    if data[4] != 2 or data[5] != 1:
+    ei_class = data[4]
+    ei_data = data[5]
+    if ei_class not in (1, 2) or ei_data not in (1, 2):
         return ""
+    endian = '<' if ei_data == 1 else '>'
 
     try:
-        e_entry     = struct.unpack_from('<Q', data, 24)[0]
-        e_phoff     = struct.unpack_from('<Q', data, 32)[0]
-        e_phentsize = struct.unpack_from('<H', data, 54)[0]
-        e_phnum     = struct.unpack_from('<H', data, 56)[0]
+        if ei_class == 1:
+            e_entry     = struct.unpack_from(endian + 'I', data, 24)[0]
+            e_phoff     = struct.unpack_from(endian + 'I', data, 28)[0]
+            e_phentsize = struct.unpack_from(endian + 'H', data, 42)[0]
+            e_phnum     = struct.unpack_from(endian + 'H', data, 44)[0]
+            ehdr_size   = 52
+            addr_width  = 8
+        else:
+            if len(data) < 64:
+                return ""
+            e_entry     = struct.unpack_from(endian + 'Q', data, 24)[0]
+            e_phoff     = struct.unpack_from(endian + 'Q', data, 32)[0]
+            e_phentsize = struct.unpack_from(endian + 'H', data, 54)[0]
+            e_phnum     = struct.unpack_from(endian + 'H', data, 56)[0]
+            ehdr_size   = 64
+            addr_width  = 16
     except struct.error:
         return ""
 
@@ -148,11 +182,18 @@ def _raw_disassemble_executable(path):
         if off + e_phentsize > len(data):
             break
         try:
-            p_type   = struct.unpack_from('<I', data, off)[0]
-            p_flags  = struct.unpack_from('<I', data, off + 4)[0]
-            p_offset = struct.unpack_from('<Q', data, off + 8)[0]
-            p_vaddr  = struct.unpack_from('<Q', data, off + 16)[0]
-            p_filesz = struct.unpack_from('<Q', data, off + 32)[0]
+            if ei_class == 1:
+                p_type   = struct.unpack_from(endian + 'I', data, off)[0]
+                p_offset = struct.unpack_from(endian + 'I', data, off + 4)[0]
+                p_vaddr  = struct.unpack_from(endian + 'I', data, off + 8)[0]
+                p_filesz = struct.unpack_from(endian + 'I', data, off + 16)[0]
+                p_flags  = struct.unpack_from(endian + 'I', data, off + 24)[0]
+            else:
+                p_type   = struct.unpack_from(endian + 'I', data, off)[0]
+                p_flags  = struct.unpack_from(endian + 'I', data, off + 4)[0]
+                p_offset = struct.unpack_from(endian + 'Q', data, off + 8)[0]
+                p_vaddr  = struct.unpack_from(endian + 'Q', data, off + 16)[0]
+                p_filesz = struct.unpack_from(endian + 'Q', data, off + 32)[0]
         except struct.error:
             continue
         if p_type != 1 or not (p_flags & 1):
@@ -167,8 +208,8 @@ def _raw_disassemble_executable(path):
     if best is None:
         return ""
 
-    header_end = max(64, e_phoff + e_phentsize * e_phnum)
-    code_start_file = max(best['offset'], header_end)
+    header_end = max(ehdr_size, e_phoff + e_phentsize * e_phnum) if e_phoff < 0x10000 else ehdr_size
+    code_start_file = max(best['offset'], header_end) if best['offset'] == 0 else best['offset']
     code_end_file = best['offset'] + best['filesz']
     if code_start_file >= code_end_file:
         return ""
@@ -179,21 +220,23 @@ def _raw_disassemble_executable(path):
     code_start_vaddr = best['vaddr'] + (code_start_file - best['offset'])
     code_end_vaddr = best['vaddr'] + best['filesz']
 
+    objdump_bin, m_arch, use_intel = _detect_objdump_target(data)
+    intel_args = ["-Mintel"] if use_intel else []
+
     tmp = tempfile.NamedTemporaryFile(suffix='.bin', delete=False)
     try:
         tmp.write(code)
         tmp.close()
         try:
             out = subprocess.check_output(
-                ["objdump", "-D", "-b", "binary", "-m", "i386:x86-64",
-                 "-Mintel", "--no-show-raw-insn",
-                 "--adjust-vma", f"0x{code_start_vaddr:x}", tmp.name],
+                [objdump_bin, "-D", "-b", "binary", "-m", m_arch]
+                + intel_args
+                + ["--no-show-raw-insn", "--adjust-vma", f"0x{code_start_vaddr:x}", tmp.name],
                 text=True, errors="replace", stderr=subprocess.DEVNULL,
             )
         except subprocess.CalledProcessError:
             out = subprocess.check_output(
-                ["objdump", "-D", "-b", "binary", "-m", "i386:x86-64",
-                 "-Mintel", tmp.name],
+                [objdump_bin, "-D", "-b", "binary", "-m", m_arch] + intel_args + [tmp.name],
                 text=True, errors="replace", stderr=subprocess.DEVNULL,
             )
     except Exception:
@@ -204,17 +247,24 @@ def _raw_disassemble_executable(path):
         except Exception:
             pass
 
-    if e_entry and code_start_vaddr < e_entry < code_end_vaddr:
-        out = re.sub(
-            r"^[0-9a-fA-F]+\s+<\.data>:\s*$",
-            f"{code_start_vaddr:016x} <pre_entry>:",
-            out, count=1, flags=re.MULTILINE,
-        )
-        out = re.sub(
-            rf"^(\s*[0-9a-fA-F]*?{e_entry:x}:)",
-            f"{e_entry:016x} <_start>:\n\\1",
-            out, count=1, flags=re.MULTILINE,
-        )
+    if e_entry and code_start_vaddr <= e_entry < code_end_vaddr:
+        if e_entry == code_start_vaddr:
+            out = re.sub(
+                r"^[0-9a-fA-F]+\s+<\.data>:\s*$",
+                f"{e_entry:0{addr_width}x} <_start>:",
+                out, count=1, flags=re.MULTILINE,
+            )
+        else:
+            out = re.sub(
+                r"^[0-9a-fA-F]+\s+<\.data>:\s*$",
+                f"{code_start_vaddr:0{addr_width}x} <pre_entry>:",
+                out, count=1, flags=re.MULTILINE,
+            )
+            out = re.sub(
+                rf"^(\s*[0-9a-fA-F]*?{e_entry:x}:)",
+                f"{e_entry:0{addr_width}x} <_start>:\n\\1",
+                out, count=1, flags=re.MULTILINE,
+            )
 
     return out
 
@@ -223,10 +273,18 @@ def disassemble(path, strict=False):
     if shutil.which("objdump") is None:
         return [], [], False, "objdump not found"
 
+    try:
+        with open(path, "rb") as f:
+            hdr = f.read(64)
+    except Exception:
+        hdr = b""
+    objdump_bin, _, use_intel = _detect_objdump_target(hdr)
+    intel_args = ["-Mintel"] if use_intel else []
+
     # 1. Normal objdump
     try:
         out = subprocess.check_output(
-            ["objdump", "-d", "-Mintel", "--no-show-raw-insn", path],
+            [objdump_bin, "-d"] + intel_args + ["--no-show-raw-insn", path],
             text=True, errors="replace", stderr=subprocess.DEVNULL,
         )
         fns, insns = _parse_disassembly(out, strict)
@@ -235,7 +293,7 @@ def disassemble(path, strict=False):
     except subprocess.CalledProcessError:
         pass
 
-    # 2. Raw fallback for sectionless ELFs
+    # 2. Raw fallback for sectionless ELFs (ELF32 & ELF64)
     try:
         raw = _raw_disassemble_executable(path)
         if raw:
@@ -248,7 +306,7 @@ def disassemble(path, strict=False):
     # 3. Last resort: objdump -d with raw bytes shown
     try:
         out = subprocess.check_output(
-            ["objdump", "-d", "-Mintel", path],
+            [objdump_bin, "-d"] + intel_args + [path],
             text=True, errors="replace", stderr=subprocess.DEVNULL,
         )
         fns, insns = _parse_disassembly(out, strict)

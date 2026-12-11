@@ -11,11 +11,11 @@ from pathlib import Path
 from src.config import (
     BASE, PROMPT_FILE, HTRE_CLI, OUT_DIR, CHECKPOINTS_BASE,
     MAX_ANALYSIS_BYTES, MAX_CHUNK_BYTES, MAX_FUNCS_PER_CHUNK,
-    MAX_HISTORY, MAX_ITERATIONS, MAX_FORMAT_RETRIES
+    CHUNKS_PREVIEW_BYTES, MAX_HISTORY, MAX_ITERATIONS, MAX_FORMAT_RETRIES, MODEL
 )
 from src.tracker import SessionTracker
 from src.sandbox import SafeSandbox
-from src.api import load_key, chat_with_payload, parse_json_reply, validate_schema
+from src.api import load_key, chat_with_payload, parse_json_reply, validate_schema, PromptTooLongError
 from src.oracle import run_byte_oracle, parse_overall_pct
 from src.verifier import build_tester_context, request_adversarial_tests, run_differential_fuzz
 from src.graph import build_user_functions_and_graph, topological_sort_batches, pack_chunks_for_reconstruction
@@ -32,10 +32,10 @@ from src.winner import (
     save_best_output
 )
 
-def build_chunks_preview(extra_files: dict, max_total_bytes: int = 80_000) -> str:
+def build_chunks_preview(extra_files: dict, max_total_bytes: int = CHUNKS_PREVIEW_BYTES) -> str:
     """
-    Shows helper chunk implementations to main() so it never calls broken stubs or crashing
-    helpers blindly. Prioritizes highest-numbered chunks (direct callees of main) first.
+    Shows helper chunk implementations to main() without overflowing context.
+    Prioritizes highest-numbered chunks (direct callees of main) first.
     """
     chunk_items = sorted(
         [(rel, txt) for rel, txt in extra_files.items() if rel.startswith("src/chunk_")],
@@ -49,7 +49,7 @@ def build_chunks_preview(extra_files: dict, max_total_bytes: int = 80_000) -> st
             selected.append((rel, txt))
             used_bytes += len(txt)
         else:
-            selected.append((rel, f"/* [Omitted {len(txt)} bytes due to 80KB preview cap; see declarations in reba_chunks.h] */"))
+            selected.append((rel, f"/* [Omitted {len(txt)} bytes; see declarations in reba_chunks.h] */"))
     selected.sort(key=lambda x: x[0])
     return "\n\n".join(f"--- {rel} ---\n{txt}" for rel, txt in selected)
 
@@ -245,13 +245,13 @@ def run_pipeline(args):
                     final_hdr = extra_files.get("include/reba_chunks.h", final_hdr)
                     session.log("[+] Warm-start loaded patched modular files from closest_winner/modular/")
 
-                chunks_preview = build_chunks_preview(extra_files, max_total_bytes=80_000)
+                chunks_preview = build_chunks_preview(extra_files, max_total_bytes=CHUNKS_PREVIEW_BYTES)
 
                 root_parts = [f"=== ROOT FUNCTION {text_funcs[a]['name']} (0x{a}) ===\n--- KUNA DECOMP ---\n{text_funcs[a]['decomp']}\n\n--- DISASM ---\n{text_funcs[a]['disasm']}\n" for a in root_addrs]
                 str_lines = [l for l in analysis.splitlines() if re.match(r'^\[0x[0-9a-fA-F]+\]', l)]
                 root_analysis_content = (
                     f"=== TARGET METADATA ===\n" + "\n".join(analysis.splitlines()[:10]) + "\n\n"
-                    f"=== STRINGS ===\n" + "\n".join(str_lines[:250]) + "\n\n"
+                    f"=== STRINGS ===\n" + "\n".join(str_lines[:100]) + "\n\n"
                     f"=== ALREADY SOLVED HELPER CHUNKS (`#include \"reba_chunks.h\"`) ===\n"
                     f"Available project files: {sorted(extra_files.keys())}\n"
                     f"The linker uses `-Wl,--allow-multiple-definition`. You can call helpers from `reba_chunks.h`,\n"
@@ -282,7 +282,6 @@ def run_pipeline(args):
         next_reason = "Initial reconstruction attempt (warm-started from checkpoint)" if warmstart else "Initial reconstruction attempt"
 
         def consider_best_overall(cc: dict, failures: list, fail_stage: int) -> bool:
-            """Updates session_best and checkpointed closest_winner; returns True if this is a new best anchor."""
             nonlocal session_best, prev_cw_score, best_anchor
             sc = score_candidate(cc)
             if session_best is None or sc >= session_best[0]:
@@ -322,10 +321,16 @@ def run_pipeline(args):
                     retry_messages = retry_messages[:2] + retry_messages[-(MAX_HISTORY - 2):]
                 req_payload = {"model": session.report["model"], "messages": retry_messages, "stream": False}
                 session.init_iteration_request(attempt_num, fmt_try, req_payload, next_reason)
-                session.log("[*] asking DeepSeek for candidate..." if fmt_try == 0 else f"[*] free JSON retry ({fmt_try}/{MAX_FORMAT_RETRIES})...")
+                session.log(f"[*] asking {MODEL} for candidate..." if fmt_try == 0 else f"[*] free JSON retry ({fmt_try}/{MAX_FORMAT_RETRIES})...")
 
                 t0 = time.time()
-                resp = chat_with_payload(api_key, req_payload)
+                try:
+                    resp = chat_with_payload(api_key, req_payload)
+                except PromptTooLongError as e:
+                    session.log(f"[!] Root prompt exceeded context window length ({e})! Truncating history...")
+                    retry_messages = [retry_messages[0], retry_messages[-1]]
+                    continue
+
                 llm_elapsed += (time.time() - t0)
                 finish_reason = resp["choices"][0].get("finish_reason", "")
                 reply, _, r_pt, r_ct = session.log_llm_reply(attempt_num, fmt_try, resp, time.time() - t0)
@@ -333,7 +338,7 @@ def run_pipeline(args):
                 session.log(f"[API Call #{session.report['api_calls']['total']}] received in {time.time() - t0:.1f}s (+{r_pt} in / +{r_ct} out, finish={finish_reason})")
 
                 if finish_reason == "length":
-                    retry_messages = list(base_messages) + [{"role": "user", "content": "Cut off at 65k tokens! Keep thinking under 1,000 tokens and output compact JSON."}]
+                    retry_messages = list(base_messages) + [{"role": "user", "content": "Cut off at context limit! Keep thinking under 1,000 tokens and output compact JSON."}]
                     continue
                 parsed, err = parse_json_reply(reply)
                 if parsed is None:

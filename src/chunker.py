@@ -3,7 +3,7 @@ import json
 import time
 from pathlib import Path
 from src.config import CHUNK_MAX_ATTEMPTS
-from src.api import chat_with_payload, parse_json_reply
+from src.api import chat_with_payload, parse_json_reply, PromptTooLongError
 from src.sandbox import SafeSandbox
 from src.tracker import SessionTracker
 from src.memory import extract_safe_compiler_errors
@@ -24,11 +24,6 @@ def strip_c_comments(text: str) -> str:
     return text
 
 def check_chunk_link_hygiene(header: str, existing_headers: str, undef_syms: list, depth: int = 0) -> str | None:
-    """
-    Catches fatal cross-file problems during chunk compilation BEFORE they poison main():
-    1. Undefined phantom data symbols (`dat_ab40`, `unk_...`) or unknown `sub_*` not in existing_headers.
-    2. Header re-declaring standard glibc/argp globals or functions (`argp_program_version_hook`, etc.).
-    """
     bad_undefs = []
     for sym in undef_syms:
         is_phantom_data = bool(PHANTOM_DATA_RE.match(sym))
@@ -89,7 +84,6 @@ def record_compiler_error(chk_dir: Path, err_text: str):
         pass
 
 def count_uncached_chunk_calls(chunk_label: str, chunk_addrs: list, ext: str, chk_dir: Path, depth: int = 0) -> tuple[int, int]:
-    """Returns (uncached_calls_needed, cached_chunks_found) for accurate API call forecasting."""
     addrs_signature = json.dumps(chunk_addrs)
     cached_addrs_file = chk_dir / f"{chunk_label}.addrs"
     cached_code_file  = chk_dir / f"{chunk_label}{ext}"
@@ -109,6 +103,21 @@ def count_uncached_chunk_calls(chunk_label: str, chunk_addrs: list, ext: str, ch
         return 0, 1
 
     return 1, 0
+
+def _build_chunk_payload_parts(chunk_addrs: list, text_funcs: dict, include_disasm: bool = True) -> tuple[list, list]:
+    func_payload_parts = []
+    expected_names = []
+    for addr in chunk_addrs:
+        f = text_funcs[addr]
+        canon_name = f["name"] if not f["name"].startswith("func_0x") else f"sub_{addr}"
+        expected_names.append(f"{canon_name} (0x{addr})")
+        disasm_block = f"\n\n--- DISASSEMBLY ---\n{f['disasm']}" if include_disasm else ""
+        func_payload_parts.append(
+            f"=== FUNCTION {canon_name} (address 0x{addr}) ===\n"
+            f"--- DECOMPILED (KUNA) ---\n{f['decomp']}"
+            f"{disasm_block}\n"
+        )
+    return func_payload_parts, expected_names
 
 def reconstruct_chunk_with_autosplit(chunk_label: str, chunk_addrs: list, text_funcs: dict,
                                      existing_headers: str, ext: str, is_aux_audit: bool,
@@ -159,61 +168,86 @@ def reconstruct_chunk_with_autosplit(chunk_label: str, chunk_addrs: list, text_f
         else:
             session.log(f"    [!] Cached {chunk_label} failed re-check ({hygiene_err or 'compile error'}). Re-solving...")
 
-    func_payload_parts = []
-    expected_names = []
-    for addr in chunk_addrs:
-        f = text_funcs[addr]
-        canon_name = f["name"] if not f["name"].startswith("func_0x") else f"sub_{addr}"
-        expected_names.append(f"{canon_name} (0x{addr})")
-        func_payload_parts.append(
-            f"=== FUNCTION {canon_name} (address 0x{addr}) ===\n"
-            f"--- DECOMPILED (KUNA) ---\n{f['decomp']}\n\n"
-            f"--- DISASSEMBLY ---\n{f['disasm']}\n"
-        )
-    
     memory_hints = load_compiler_memory_hints(chk_dir)
+    include_disasm = True
 
-    if is_aux_audit:
-        chunk_prompt = (
-            "You are auditing .text functions that were NOT directly called by main().\n"
-            "Analyze the instructions carefully:\n"
-            "- If ALL of these functions are strictly standard GCC/ELF runtime startup (_start, __libc_start_main, "
-            "__cxa_finalize, tm_clones with zero custom user logic), return: {\"skip\": true, \"header\": \"\", \"code\": \"\"}\n"
-            "- If ANY function contains custom user logic, reconstruct ONLY the custom functions using their canonical names "
-            f"({', '.join(expected_names)}) and return skip=false.\n"
-            "Keep your reasoning concise (under 1000 tokens).\n"
-            "Reply ONLY with JSON:\n"
-            "{\n  \"skip\": false,\n  \"header\": \"/* declarations */\",\n  \"code\": \"#include <stdio.h>\\n...\"\n}\n\n"
-            + memory_hints + "\n"
-            + "\n".join(func_payload_parts)
-        )
-    else:
-        chunk_prompt = (
-            "You are reconstructing a module of helper functions.\n"
-            "CRITICAL LINKING & NAMING RULES:\n"
-            f"1. Implement EVERY function listed using its EXACT canonical name: {', '.join(expected_names)}.\n"
-            "   (Using `sub_<hex>` ensures all chunks and main() link together without undefined references!)\n"
-            "2. Inside function bodies, write CLEAN C with meaningful local variable names (no eax/ecx/v1).\n"
-            "3. ONLY call standard libc/POSIX functions OR functions declared in `reba_chunks.h` (or in this chunk).\n"
-            "4. NEVER leave dangling `extern dat_XXXX;` / `extern unk_XXXX;` references! Either define/initialize globals in this chunk (and export in `header`) OR use standard C/libc idioms instead of raw `.rodata` addresses.\n"
-            "5. NEVER re-declare standard system symbols (`argp_*`, `program_invocation_*`, `optind`, `errno`, etc.) in `header`—just `#include` the standard `<argp.h>`/`<getopt.h>`/`<errno.h>` in `code`.\n"
-            "6. Make all functions NON-STATIC and keep reasoning concise (under 1000 tokens).\n\n"
-            f"Already-solved headers (`include/reba_chunks.h`):\n```c\n{existing_headers}\n```\n\n"
-            + memory_hints + "\n"
-            "Reply ONLY with JSON:\n"
-            "{\n  \"skip\": false,\n  \"header\": \"long sub_1280(const char *s, int n);\",\n  \"code\": \"#include <stdio.h>\\n#include <stdlib.h>\\n#include \\\"reba_chunks.h\\\"\\n\\nlong sub_1280(...) { ... }\"\n}\n\n"
-            + "\n".join(func_payload_parts)
-        )
+    def make_prompt(include_disasm=True, concise=False):
+        parts, exp_names = _build_chunk_payload_parts(chunk_addrs, text_funcs, include_disasm=include_disasm)
+        concise_rule = " Keep internal reasoning under 300 tokens and output compact JSON." if concise else " Keep your reasoning concise (under 1000 tokens)."
+        if is_aux_audit:
+            return (
+                "You are auditing .text functions that were NOT directly called by main().\n"
+                "Analyze the instructions carefully:\n"
+                "- If ALL of these functions are strictly standard GCC/ELF runtime startup (_start, __libc_start_main, "
+                "__cxa_finalize, tm_clones with zero custom user logic), return: {\"skip\": true, \"header\": \"\", \"code\": \"\"}\n"
+                "- If ANY function contains custom user logic, reconstruct ONLY the custom functions using their canonical names "
+                f"({', '.join(exp_names)}) and return skip=false.\n"
+                f"{concise_rule}\n"
+                "Reply ONLY with JSON:\n"
+                "{\n  \"skip\": false,\n  \"header\": \"/* declarations */\",\n  \"code\": \"#include <stdio.h>\\n...\"\n}\n\n"
+                + memory_hints + "\n"
+                + "\n".join(parts)
+            )
+        else:
+            return (
+                "You are reconstructing a module of helper functions.\n"
+                "CRITICAL LINKING & NAMING RULES:\n"
+                f"1. Implement EVERY function listed using its EXACT canonical name: {', '.join(exp_names)}.\n"
+                "2. Inside function bodies, write CLEAN C with meaningful local variable names.\n"
+                "3. ONLY call standard libc/POSIX functions OR functions declared in `reba_chunks.h` (or in this chunk).\n"
+                "4. NEVER leave dangling `extern dat_XXXX;` references! Either define/initialize constants or use standard C/libc idioms.\n"
+                "5. NEVER re-declare standard system symbols (`argp_*`, `optind`, `errno`) in `header`—just `#include` standard headers.\n"
+                f"6. Make all functions NON-STATIC.{concise_rule}\n\n"
+                f"Already-solved headers (`include/reba_chunks.h`):\n```c\n{existing_headers}\n```\n\n"
+                + memory_hints + "\n"
+                "Reply ONLY with JSON:\n"
+                "{\n  \"skip\": false,\n  \"header\": \"long sub_1280(const char *s, int n);\",\n  \"code\": \"#include <stdio.h>\\n#include <stdlib.h>\\n#include \\\"reba_chunks.h\\\"\\n\\nlong sub_1280(...) { ... }\"\n}\n\n"
+                + "\n".join(parts)
+            )
 
+    chunk_prompt = make_prompt(include_disasm=True)
     messages = [{"role": "user", "content": chunk_prompt}]
     
     for attempt in range(1, CHUNK_MAX_ATTEMPTS + 1):
         session.log(f"    [{chunk_label} ({len(chunk_addrs)} funcs)] Asking AI (attempt {attempt}/{CHUNK_MAX_ATTEMPTS})...")
         payload = {"model": session.report["model"], "messages": messages, "stream": False}
         t0 = time.time()
-        resp = chat_with_payload(api_key, payload)
+        try:
+            resp = chat_with_payload(api_key, payload)
+        except PromptTooLongError:
+            session.log(f"    [!] {chunk_label} prompt exceeded context window length!")
+            if len(chunk_addrs) > 1 and depth < 4:
+                mid = len(chunk_addrs) // 2
+                session.log(f"    [*] Auto-splitting {chunk_label} ({len(chunk_addrs)} funcs -> {mid} + {len(chunk_addrs)-mid})...")
+                ok1, res1 = reconstruct_chunk_with_autosplit(
+                    f"{chunk_label}a", chunk_addrs[:mid], text_funcs, existing_headers,
+                    ext, is_aux_audit, api_key, sandbox, session, chk_dir, depth + 1
+                )
+                if not ok1:
+                    return False, []
+                updated_hdr = existing_headers
+                for _, h, _ in res1:
+                    updated_hdr += f"\n{h}\n"
+                ok2, res2 = reconstruct_chunk_with_autosplit(
+                    f"{chunk_label}b", chunk_addrs[mid:], text_funcs, updated_hdr,
+                    ext, is_aux_audit, api_key, sandbox, session, chk_dir, depth + 1
+                )
+                if not ok2:
+                    return False, []
+                cached_addrs_file.write_text(addrs_signature, encoding="utf-8")
+                cached_split_file.write_text("split", encoding="utf-8")
+                return True, res1 + res2
+            elif include_disasm:
+                session.log(f"    [*] Single monolithic function in {chunk_label}: pruning raw assembly from prompt to fit context...")
+                include_disasm = False
+                chunk_prompt = make_prompt(include_disasm=False, concise=True)
+                messages = [{"role": "user", "content": chunk_prompt}]
+                continue
+            else:
+                session.log(f"    [!] Fatal: Function in {chunk_label} exceeds model context length even without disassembly.")
+                return False, []
+
         elapsed = time.time() - t0
-        
         choice = resp["choices"][0]
         finish_reason = choice.get("finish_reason", "")
         reply = choice["message"].get("content") or ""
@@ -242,8 +276,14 @@ def reconstruct_chunk_with_autosplit(chunk_label: str, chunk_addrs: list, text_f
                 cached_addrs_file.write_text(addrs_signature, encoding="utf-8")
                 cached_split_file.write_text("split", encoding="utf-8")
                 return True, res1 + res2
+            elif include_disasm:
+                session.log(f"    [*] Single monolithic function in {chunk_label}: dropping raw assembly to give model maximum output token headroom...")
+                include_disasm = False
+                chunk_prompt = make_prompt(include_disasm=False, concise=True)
+                messages = [{"role": "user", "content": chunk_prompt}]
+                continue
             else:
-                messages = [{"role": "user", "content": chunk_prompt + "\n\nCRITICAL: Keep reasoning under 500 tokens and output compact JSON."}]
+                messages = [{"role": "user", "content": chunk_prompt + "\n\nCRITICAL: Keep reasoning under 200 tokens and output compact JSON immediately."}]
                 continue
 
         data, err = parse_json_reply(reply)
@@ -286,26 +326,6 @@ def reconstruct_chunk_with_autosplit(chunk_label: str, chunk_addrs: list, text_f
             record_compiler_error(chk_dir, err_msg)
             messages.append({"role": "assistant", "content": reply})
             messages.append({"role": "user", "content": f"Compile/Link check failed:\n{err_msg}\nFix it and reply with JSON only."})
-
-    if len(chunk_addrs) > 1 and depth < 4:
-        mid = len(chunk_addrs) // 2
-        session.log(f"    [!] {chunk_label} failed {CHUNK_MAX_ATTEMPTS} compile attempts. Auto-splitting ({mid} + {len(chunk_addrs)-mid} funcs)...")
-        ok1, res1 = reconstruct_chunk_with_autosplit(
-            f"{chunk_label}a", chunk_addrs[:mid], text_funcs, existing_headers,
-            ext, is_aux_audit, api_key, sandbox, session, chk_dir, depth + 1
-        )
-        if not ok1:
-            return False, []
-        updated_hdr = existing_headers + "\n" + "\n".join(h for _, h, _ in res1)
-        ok2, res2 = reconstruct_chunk_with_autosplit(
-            f"{chunk_label}b", chunk_addrs[mid:], text_funcs, updated_hdr,
-            ext, is_aux_audit, api_key, sandbox, session, chk_dir, depth + 1
-        )
-        if not ok2:
-            return False, []
-        cached_addrs_file.write_text(addrs_signature, encoding="utf-8")
-        cached_split_file.write_text("split", encoding="utf-8")
-        return True, res1 + res2
 
     session.log(f"[!] {chunk_label} failed after {CHUNK_MAX_ATTEMPTS} attempts.")
     return False, []

@@ -174,7 +174,7 @@ class SessionTracker:
         if raw_resp:
             msg = raw_resp["choices"][0]["message"]
             reply_text = msg.get("content") or ""
-            thinking_text = msg.get("reasoning_content") or ""
+            thinking_text = msg.get("reasoning_content") or msg.get("reasoning") or ""
             self.write_file_now(f"{prefix}_raw_api_response.json", json.dumps(raw_resp, indent=2))
             self.write_file_now(f"{prefix}_raw_reply.txt", reply_text)
             self.write_file_now(f"{prefix}_ai_thinking.txt", thinking_text or "[No reasoning_content]")
@@ -215,7 +215,7 @@ class SessionTracker:
         prefix = f"iter_{iter_num:02d}_try_{format_retry}" if format_retry > 0 else f"iter_{iter_num:02d}"
         msg = raw_resp["choices"][0]["message"]
         reply_text = msg.get("content") or ""
-        thinking_text = msg.get("reasoning_content") or ""
+        thinking_text = msg.get("reasoning_content") or msg.get("reasoning") or ""
         
         self.write_file_now(f"{prefix}/raw_api_response.json", json.dumps(raw_resp, indent=2))
         self.write_file_now(f"{prefix}/raw_reply.txt", reply_text)
@@ -295,7 +295,7 @@ class SessionTracker:
         v_dir = f"iter_{iter_num:02d}/verification"
         msg = raw_resp["choices"][0]["message"]
         reply_text = msg.get("content") or ""
-        thinking_text = msg.get("reasoning_content") or ""
+        thinking_text = msg.get("reasoning_content") or msg.get("reasoning") or ""
         
         self.write_file_now(f"{v_dir}/stage_{stage}_attempt_{attempt}_raw_api_response.json", json.dumps(raw_resp, indent=2))
         self.write_file_now(f"{v_dir}/stage_{stage}_attempt_{attempt}_raw_reply.txt", reply_text)

@@ -2,9 +2,69 @@ import re
 import json
 from pathlib import Path
 
+_ONLY_B_LINE_RE = re.compile(r'^\s*(?:N/A|[\d.]+%)\s+(\S+)\s+\(only B\)')
+_USER_B_HINT_RE = re.compile(
+    r'^(?:main|_start|sub_[0-9a-fA-F]+|func_[0-9a-fA-F]+|parse\w*|check\w*|verify\w*|sys_\w*|put\w*|read_\w*|write_\w*)$'
+)
+
+def _filter_oracle_preamble(preamble: str) -> str:
+    """When a candidate links static libc (>20 `(only B)` functions), omits stdlib noise while keeping user & A functions."""
+    lines = preamble.splitlines()
+    only_b_count = sum(1 for l in lines if _ONLY_B_LINE_RE.match(l))
+    if only_b_count <= 20:
+        return preamble
+
+    out = []
+    skipped = 0
+    for line in lines:
+        m = _ONLY_B_LINE_RE.match(line)
+        if m and not _USER_B_HINT_RE.match(m.group(1)):
+            skipped += 1
+            continue
+        if skipped and not line.strip():
+            out.append(f"  ... ({skipped} static runtime '(only B)' functions omitted)")
+            skipped = 0
+        out.append(line)
+    if skipped:
+        out.append(f"  ... ({skipped} static runtime '(only B)' functions omitted)")
+    return "\n".join(out)
+
 def extract_safe_oracle_chunks(oracle_out: str, max_chunks: int = 3) -> str:
-    chunks = re.split(r'\n(?=\[chunk \d+\])', oracle_out)
-    return "\n".join(chunks[:max_chunks])
+    """
+    Preserves full user-code diff chunks while semantically collapsing huge static-libc
+    insertions (keeping 100% of `- A` original lines and user `+ B` lines).
+    """
+    parts = re.split(r'\n(?=\[chunk \d+\])', oracle_out)
+    if not parts:
+        return oracle_out
+
+    kept = [_filter_oracle_preamble(parts[0])]
+    for ch in parts[1 : 1 + max_chunks]:
+        lines = ch.splitlines()
+        a_lines = [l for l in lines if l.lstrip().startswith("- A")]
+        b_lines = [l for l in lines if l.lstrip().startswith("+ B")]
+        if len(b_lines) > 100 and len(a_lines) <= 50:
+            header = lines[0]
+            kept_body = []
+            b_head_kept = 0
+            b_tail = b_lines[-15:]
+            omitted = len(b_lines) - 35 - len(b_tail)
+            inserted_note = False
+            for l in lines[1:]:
+                if l.lstrip().startswith("+ B"):
+                    if b_head_kept < 35:
+                        kept_body.append(l)
+                        b_head_kept += 1
+                    elif not inserted_note:
+                        kept_body.append(f"    ... [{omitted} static runtime '+ B' instructions omitted] ...")
+                        inserted_note = True
+                else:
+                    kept_body.append(l)
+            kept_body.extend(b_tail)
+            kept.append(header + "\n" + "\n".join(kept_body))
+        else:
+            kept.append(ch)
+    return "\n".join(kept)
 
 def extract_safe_compiler_errors(stderr_text: str) -> str:
     """Extracts unique real compiler/linker errors without warning spam."""
@@ -168,7 +228,7 @@ def build_anchored_messages(root_system_prompt: str, root_analysis_content: str,
         s2 = info.get("stage_2")
         s2_str = f", Stage 2: {s2['passed']}/{s2['total']} ({s2['pass_pct']:.2f}%)" if s2 else ""
         fail_stage = best_anchor["fail_stage"]
-        fail_dump = json.dumps(pick_diverse_failures(best_anchor["failures"], 8), indent=2) if best_anchor["failures"] else "[]"
+        fail_dump = json.dumps(pick_diverse_failures(best_anchor["failures"], 6), indent=2) if best_anchor["failures"] else "[]"
         patches_note = ""
         if best_anchor.get("file_patches"):
             patches_note = "\nActive `file_patches` in this best candidate:\n" + "\n".join(
