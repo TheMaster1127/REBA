@@ -11,12 +11,12 @@ class PromptTooLongError(Exception):
     pass
 
 def load_key():
-    if BACKEND == "ollama":
+    if BACKEND == "local":
         if KEY_FILE.exists():
             k = KEY_FILE.read_text().strip()
             if k:
                 return k
-        return "ollama"
+        return "strata"
     if not KEY_FILE.exists():
         sys.exit(f"error: {KEY_FILE} not found")
     k = KEY_FILE.read_text().strip()

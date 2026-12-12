@@ -1,6 +1,6 @@
 # REBA — Complete Technical Documentation & Engineering Post-Mortem
 
-> **Document Scope:** Full architectural specification, mathematical design, security model, forensic telemetry layout, and a candid engineering post-mortem of every failure mode discovered and resolved during development.
+> **Document Scope:** Full architectural specification, mathematical design, security model, forensic telemetry layout, local inference engine integration, and a candid engineering post-mortem of every failure mode discovered and resolved during development.
 
 ---
 
@@ -13,7 +13,8 @@
 6. [Object-Level Link Hygiene & Linker Hot-Patching](#6-object-level-link-hygiene--linker-hot-patching)
 7. [Two-Stage Adversarial Differential Verification & Diff Analysis](#7-two-stage-adversarial-differential-verification--diff-analysis)
 8. [Forensic Telemetry, Checkpointing & Cross-Run Warm-Start](#8-forensic-telemetry-checkpointing--cross-run-warm-start)
-9. [Engineering Post-Mortem: 16 Concrete Case Studies](#9-engineering-post-mortem-16-concrete-case-studies)
+9. [Engineering Post-Mortem: 18 Concrete Case Studies](#9-engineering-post-mortem-18-concrete-case-studies)
+10. [Local Strata Execution Architecture & Runaway Guardrails](#10-local-strata-execution-architecture--runaway-guardrails)
 
 ---
 
@@ -92,6 +93,7 @@ REBA operates as a multi-stage autonomous state machine. When presented with an 
 │ PHASE 5: TWO-STAGE ADVERSARIAL VERIFICATION                             │
 │ • Stage 1: Exhaustive test suite (arguments, stdin, switch coverage)    │
 │ • Run differential fuzzing inside Bubblewrap (--unshare-all)            │
+│ • Early loop-abort after 8 consecutive candidate-only timeouts          │
 │ • Full unified diff extraction centered on first output mismatch        │
 │ • Stage 2: Survivors trigger second AI pass for extreme edge cases      │
 │ • Track best candidate by pass percentage with most-recent tie-breaker  │
@@ -109,20 +111,27 @@ REBA operates as a multi-stage autonomous state machine. When presented with an 
 ## 3. Module-by-Module Technical Specification
 
 ### `reba.py` (CLI Front-End)
-A minimal, lightweight dispatcher (~30 lines) that isolates CLI argument parsing from execution logic.
+A minimal, lightweight dispatcher (~35 lines) that isolates CLI argument parsing from execution logic.
 * **Arguments:**
   * `binary`: Path to the ELF target.
   * `--func <name|addr>`: Scopes extraction and synthesis to a single isolated function.
   * `--chunked`: Forces bottom-up multi-pass chunking regardless of binary size.
   * `--clean`: Wipes cached checkpoints in `.reba_checkpoints/<bin>_<sha16>/` to force a clean re-solve.
   * `--skip-feasibility`: Overrides pre-flight safety size checks.
+  * `--local`: Switches backend profile from DeepSeek Cloud to the local Strata OpenAI-compatible endpoint (`http://127.0.0.1:8080/v1/chat/completions`), unlocking limitless iterations and local chunk budgets.
+  * `--model <id>`: Overrides the configured model ID for either backend.
+  * `--allow-asm`: Permits multi-instruction inline assembly blocks for raw freestanding/syscall targets.
+
+### `src/config.py` (Backend Profiles & Envelopes)
+Defines dual backend profiles (`deepseek` vs `local`), chunk sizing, retry caps, feasibility gates, and sandbox timeouts (`SANDBOX_TIMEOUT_S = 4.0`, `COMPILE_TIMEOUT_S = 30.0`). See **[Section 10](#10-local-strata-execution-architecture--runaway-guardrails)** for local parameter details.
 
 ### `src/pipeline.py` (Core Orchestration Engine)
 Contains the primary execution loop of the REBA engine:
 * Drives static extraction via `htre_cli.py`.
 * Constructs the topological synthesis plan.
-* Manages the iterative reconstruction loop across `MAX_ITERATIONS` attempts.
+* Manages the iterative reconstruction loop across `MAX_ITERATIONS` attempts (`10` on cloud, `9999` locally).
 * **Regression Discarding:** Detects when an experiment scores lower than the current best anchor, explicitly instructing the AI to discard the regression and return to the anchor.
+* **Graceful Interrupt Checkpointing:** Captures `KeyboardInterrupt` (`Ctrl+C`) to preserve the highest-scoring `closest_winner` before exit.
 * Emits the final modular project via `src/winner.py`.
 
 ### `src/memory.py` (Cross-Run Telemetry & Working Memory)
@@ -156,12 +165,12 @@ Handles candidate ranking and modular artifact generation:
 ### `src/sandbox.py` (Hardened Bubblewrap Isolation)
 * Implements air-gapped sandboxing using `bwrap --unshare-all --cap-drop ALL --clearenv`.
 * Verifies environment safety at startup using a self-test command (`echo REBA_SANDBOX_OK`).
-* Enforces POSIX resource limits (`RLIMIT_CPU`, `RLIMIT_FSIZE`) and execution timeouts.
+* Enforces POSIX resource limits (`RLIMIT_CPU`, `RLIMIT_FSIZE`) and execution timeouts (`SANDBOX_TIMEOUT_S`).
 * Normalizes target execution to `./target_bin` to prevent `argv[0]`-dependent divergence.
 
 ### `src/verifier.py` (Adversarial Fuzzing & Diff Analysis)
-* Generates exhaustive Stage 1 test suites (50–160+ tests) covering flags, switch cases, boundary values, and file/stdin operations.
-* Triggers Stage 2 "Double-Poke" edge-case tests on candidates achieving 100% on Stage 1.
+* Generates bounded Stage 1 (`<= 60` tests) and Stage 2 (`<= 45` tests) suites using `max_tokens = 8192` and a 256-character string cap per test to eliminate repetitive JSON token loops.
+* Prints live progress every 10 tests or on timeout, and aborts remaining tests early if a broken candidate times out 8 times in a row while the original binary runs cleanly.
 * **`format_output_for_report()`**: Preserves complete stdout/stderr strings unless exceeding 4 KB, in which case it centers a window around the first differing byte.
 * **`make_unified_diff_snippet()`**: Emits standard unified diffs (`--- ORIG\n+++ CAND`) showing exact line and character disparities.
 
@@ -209,7 +218,7 @@ Every SCC cluster is treated as an indivisible atomic unit and synthesized withi
    $$V_{\text{reachable}} = \{ v \in V \mid \text{main} \rightsquigarrow v \}, \quad V_{\text{aux}} = V \setminus V_{\text{reachable}}$$
 2. **Deterministic Ordering:** Python sets randomize iteration order due to siphash seed randomization (`PYTHONHASHSEED`). REBA sorts all clusters, neighbors, and synthesis batches strictly by numeric hexadecimal entry address:
    $$\text{SortKey}(C) = \min_{v \in C} \text{int}(\text{Addr}(v), 16)$$
-3. **Synthesis Packing:** Clusters are scheduled bottom-up (leaves first, root last) and packed into translation units respecting `MAX_CHUNK_BYTES` (150 KB) and `MAX_FUNCS_PER_CHUNK` (15 functions).
+3. **Synthesis Packing:** Clusters are scheduled bottom-up (leaves first, root last) and packed into translation units respecting `MAX_CHUNK_BYTES` and `MAX_FUNCS_PER_CHUNK`.
 
 ---
 
@@ -285,7 +294,7 @@ If supplied, REBA applies these patches to a private translation unit overlay, v
 ## 7. Two-Stage Adversarial Differential Verification & Diff Analysis
 
 ### Stage 1: Branch & Switch Exhaustion
-The Test AI inspects strings, disassembly, and Kuna ASTs to construct an adversarial test suite (50–160+ test cases) targeting 100% control-flow branch coverage:
+The Test AI inspects strings, disassembly, and Kuna ASTs to construct an adversarial test suite (20–60 tests) targeting 100% control-flow branch coverage:
 * Every command-line flag (short, long, concatenated e.g. `-afis`, repeated e.g. `-a -a`).
 * Every switch case and subcommand.
 * Ambiguous prefixes (`--=x`, `---`).
@@ -293,7 +302,7 @@ The Test AI inspects strings, disassembly, and Kuna ASTs to construct an adversa
 * File inputs (valid files, `/dev/null`, `/nonexistent`, directories `/`, stdin streams `# comments`).
 
 ### Stage 2: Adversarial "Double-Poke"
-Candidates achieving 100% on Stage 1 trigger an immediate second AI pass generating 15–40+ extreme edge-case tests designed to expose subtle decompilation bugs:
+Candidates achieving 100% on Stage 1 trigger an immediate second AI pass generating 15–45 extreme edge-case tests designed to expose subtle decompilation bugs:
 * 64-bit integer overflow limits (`LONG_MAX + 1`).
 * Malformed numeric strings (`12abc`, `+005`).
 * Embedded NULL bytes, UTF-8 sequences, whitespace variations.
@@ -345,7 +354,7 @@ When re-running a binary, REBA detects `.reba_checkpoints/<binary>_<sha16>/close
 
 ---
 
-## 9. Engineering Post-Mortem: 16 Concrete Case Studies
+## 9. Engineering Post-Mortem: 18 Concrete Case Studies
 
 ### Case Study 1: Decompiler Latency Bottleneck
 * **Failure:** Ghidra headless required 25–45 seconds per run due to JVM startup, slowing iteration cycles.
@@ -428,3 +437,35 @@ When re-running a binary, REBA detects `.reba_checkpoints/<binary>_<sha16>/close
 * **Failure:** Clean run failed with segfaults across 100% of tests.
 * **Root Cause:** `chunk_5.c` emitted `extern dat_ab40;` without defining it. Independent compilation (`gcc -c`) passed, but linking `main()` caused crashes or link failures.
 * **Resolution:** Implemented the `nm -u` hygiene gate in `compile_object_check`, rejecting any chunk referencing undeclared `dat_*` labels before it can be checkpointed.
+
+### Case Study 17: Unbounded Stage 2 JSON Generation & Infinite-Loop Fuzz Stalls (`j444`)
+* **Failure:** During local testing of `j444`, an infinite-looping candidate hung silently for `267.90s` across all 89 Stage 1 tests (`89 × 3s`), and Stage 2 test generation hit a `33,000+` token JSON runaway loop asking for `"long inputs"`.
+* **Root Cause:** `run_differential_fuzz` ran every test blindly with no progress output or loop detection, and `request_adversarial_tests` passed no `max_tokens` cap when running against local 128K endpoints.
+* **Resolution:** Added live progress logging, early-abort termination after 8 consecutive candidate-only timeouts (while keeping `total = len(test_cases)` so scoring remains fair), capped test-generation responses at `max_tokens = 8192`, and restricted generated test payloads to `<= 256` characters and `<= 45–60` cases.
+
+### Case Study 18: 16 GB AMD ROCm VRAM Exhaustion (`SIGKILL`) & Hybrid MoE Caching
+* **Failure:** Naive local deployment of `Qwen4-35B-A3B` (`Q4_K_M`, 33.6 GiB) caused static CPU layer offloading (~12–23 tok/s, dropping to `3.45 tok/s` on SSD page faults) and, when free VRAM fell below 512 MiB (`481 MiB`), triggered `amdgpu` GTT RAM eviction (`97%` host RAM), Wayland/audio stutters, and kernel `SIGKILL`.
+* **Root Cause:** Static layer split without dynamic MoE expert caching, combined with insufficient VRAM reserve for multi-monitor Wayland compositors/browsers and unpinned/unbounded glibc heap retention on 32 GB RAM hosts.
+* **Resolution:** Standardized `--local` on Strata running `qwen4-35b-a3b-gsq-rco-iq3_xxs` (`~15.5 GB` core + SSD-streamed `Q8_0` n-gram table) with a mandatory `4096 MiB` compositor VRAM reserve, `STRATA_RESIDENT_PIN=0`, `vm.swappiness=10`, `MALLOC_MMAP_THRESHOLD_=1048576 MALLOC_ARENA_MAX=4`, and `reasoning_budget_tokens = 3000`. Achieved steady **`75–85 tok/s`** and **100% behavioral proof** (`89/89` Stage 1 + `34/34` Stage 2) on `j444`—including faithful reconstruction of non-standard `sys_read(1, ...)` (`fd = 1`) I/O.
+
+---
+
+## 10. Local Strata Execution Architecture & Runaway Guardrails
+
+When `--local` (or `REBA_BACKEND=local`) is enabled, REBA swaps the cloud configuration for a zero-cost, limitless local inference architecture tuned for hybrid VRAM/RAM/NVMe MoE execution on consumer 16 GB GPUs + 32 GB RAM workstations:
+
+### Tiered Memory Topology (`RX 9060 XT 16 GB` + `32 GB DDR5` + `PCIe 4.0 NVMe`)
+1. **GPU VRAM (~12 GB active, ~4 GB reserved):** Holds shared dense/attention weights, the sparse-attention `128K` KV cache (`~1.8 GB` across 10 full-attention layers), the built-in `blk.40` MTP draft layer, and ~6,900 dynamically cached hot MoE experts (`~7.6 GB`).
+2. **Host DDR5 RAM:** Holds remaining cold MoE experts + OS/compositor (`STRATA_RESIDENT_PIN=0` ensures desktop/Kuna processes are not starved on 32 GB systems; `vm.swappiness=10` prioritizes dropping clean mmap pages over swapping compositor buffers).
+3. **NVMe SSD:** Serves the ~21.8 GB `Q8_0` n-gram ("Engram") embedding table via lazy memory mapping without occupying VRAM.
+
+### Thinking-Budget Enforcement vs. Reply Truncation
+In standard OpenAI-compatible runners lacking a thinking budget, setting a single `max_tokens` cap can kill reasoning mid-`<think>` before any JSON candidate is emitted, while leaving thinking uncapped triggers multi-minute self-checking loops.
+* Strata enforces **`reasoning_budget_tokens = 3000`** server-side: once `<think>` hits 3,000 tokens (~38s), the engine injects a closing transition into `</think>` and allows the model to complete its JSON answer using its accumulated thoughts as context.
+* REBA sends `"reasoning_effort": "high"` by default on local runs (overridable via `REBA_THINK=low|medium|high|none`) while leaving root candidate generation untruncated and strictly bounding Stage 1/2 test generation at `max_tokens = 8192`.
+
+### Limitless Local Mode (`src/config.py`)
+Because local execution incurs zero monetary cost, `--local` disables cloud budget gates:
+* **`MAX_ITERATIONS = 9999`**, **`CHUNK_MAX_ATTEMPTS = 15`**, **`MAX_FORMAT_RETRIES = 6`**.
+* **Feasibility ceiling raised to `50 MB`** (`MAX_TOTAL_ANALYSIS_CAP`), allowing REBA to attempt arbitrarily large targets in chunked mode (`64 KB` chunks, `8` funcs/chunk, `30 KB` helper preview in root synthesis).
+* Users can terminate long sessions cleanly at any time with **`Ctrl+C`**, triggering `save_best_output()` to preserve the highest-scoring modular `closest_winner/` project on disk.

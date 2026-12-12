@@ -75,8 +75,9 @@ def request_adversarial_tests(api_key: str, tester_context: str, session: Sessio
             "- Decode hardcoded little-endian constants or XOR tables from DATA / RODATA HEX and include the EXACT winning/secret input(s)!\n"
             "- If the binary reads stdin, craft valid AND invalid multi-line stdin sequences.\n"
             "- NEVER test /proc/self/* paths (e.g. /proc/self/cmdline, /proc/self/exe, /proc/self/maps).\n"
+            "- Keep any single test input <= 256 chars and output at most 60 distinct tests.\n"
             "- Use valid JSON escapes ONLY (\\u0000 instead of \\x00, \\u000b instead of \\v).\n"
-            "Output as many tests as needed (e.g., 20 to 60+ tests for multi-mode binaries).\n"
+            "Output as many tests as needed (20 to 60 tests max).\n"
             "Reply ONLY with a JSON object:\n"
             "{\n"
             "  \"tests\": [\n"
@@ -96,12 +97,12 @@ def request_adversarial_tests(api_key: str, tester_context: str, session: Sessio
             f"{tester_context}\n\n"
             "The candidate program PASSED all Stage 1 tests:\n"
             f"{passed_summary}\n\n"
-            "Now POKE EVEN HARDER. Generate a SECOND, COMPLETELY DIFFERENT batch of 15 to 40+ extreme edge-case tests.\n"
+            "Now POKE EVEN HARDER. Generate a SECOND, COMPLETELY DIFFERENT batch of 15 to 40 extreme edge-case tests (do NOT exceed 45 tests or repeat near-identical cases).\n"
             "Hunt specifically for subtle decompilation bugs:\n"
             "- Negative values passed to unsigned/switch bounds (e.g. -2, -5, -100, INT_MIN)\n"
             "- 64-bit integer overflows (LONG_MAX + 1, LONG_MIN - 1, LONG_MIN / -1)\n"
             "- Malformed strings, partial numeric strings (12abc), leading zeros/signs (+005, -0)\n"
-            "- Weird whitespace, embedded nulls (in stdin only, using \\u0000), Unicode, empty strings, long inputs\n"
+            "- Weird whitespace, embedded nulls (in stdin only, using \\u0000), Unicode, empty strings, moderately long inputs (keep every single test string <= 256 chars)\n"
             "- NEVER test /proc/self/* paths and NEVER put \\u0000 inside \"args\" (OS argv cannot contain NUL).\n"
             "- STRICT JSON escapes ONLY: use \\u000b / \\u0000, NEVER \\x0b / \\x00 / \\v.\n"
             "- Any mode, case, or branch not thoroughly tortured in Stage 1.\n"
@@ -117,7 +118,7 @@ def request_adversarial_tests(api_key: str, tester_context: str, session: Sessio
     t_total0 = time.time()
     
     for attempt in range(1, 4):
-        payload = {"model": MODEL, "messages": messages, "stream": False}
+        payload = {"model": MODEL, "messages": messages, "stream": False, "max_tokens": 8192}
         session.log_test_gen_request(iter_num, stage, attempt, payload, why)
         t_call0 = time.time()
         resp = chat_with_payload(api_key, payload)
@@ -132,7 +133,7 @@ def request_adversarial_tests(api_key: str, tester_context: str, session: Sessio
         messages = [
             {
                 "role": "user",
-                "content": user_prompt + f"\n\nCRITICAL: Your previous output was invalid JSON ({err}). Use \\u00XX escapes (NEVER \\xXX or \\v) and output valid JSON ONLY.",
+                "content": user_prompt + f"\n\nCRITICAL: Your previous output was invalid JSON ({err}). Use \\u00XX escapes (NEVER \\xXX or \\v), keep total output compact (15-35 tests), and output valid JSON ONLY.",
             }
         ]
 
@@ -144,6 +145,8 @@ def run_differential_fuzz(orig_bin: Path, cand_bin: Path, test_cases: list, sand
     t_start = time.time()
     passed = 0
     failures = []
+    cand_only_timeouts = 0
+    total_tests = len(test_cases)
     
     jsonl_fp, txt_fp = session.open_test_streams(iter_num, stage, cand_idx)
     try:
@@ -213,7 +216,12 @@ def run_differential_fuzz(orig_bin: Path, cand_bin: Path, test_cases: list, sand
             
             if match:
                 passed += 1
+                cand_only_timeouts = 0
             else:
+                if r_cand["timeout"] and not r_orig["timeout"]:
+                    cand_only_timeouts += 1
+                else:
+                    cand_only_timeouts = 0
                 orig_out_snip, cand_out_snip = format_output_for_report(orig_out_str, cand_out_str)
                 orig_err_snip, cand_err_snip = format_output_for_report(orig_err_str, cand_err_str)
                 fail_entry = {
@@ -238,14 +246,24 @@ def run_differential_fuzz(orig_bin: Path, cand_bin: Path, test_cases: list, sand
                 if err_diff:
                     fail_entry["stderr_diff"] = err_diff
                 failures.append(fail_entry)
+
+            if (idx + 1) % 10 == 0 or (idx + 1) == total_tests or r_cand["timeout"]:
+                print(f"    [Stage {stage} Cand #{cand_idx}] {idx + 1}/{total_tests} tested (passed={passed})", flush=True)
+
+            if cand_only_timeouts >= 8 and (idx + 1) < total_tests:
+                msg = f"    [!] Candidate #{cand_idx} timed out 8 times in a row (infinite loop) — skipping remaining {total_tests - idx - 1} tests!"
+                session.log(msg)
+                txt_fp.write(f"\n[ABORTED EARLY at test #{idx + 1}/{total_tests}: candidate stuck in infinite loop]\n")
+                txt_fp.flush()
+                break
     finally:
         jsonl_fp.close()
         txt_fp.close()
                 
     exec_elapsed = time.time() - t_start
     return {
-        "total": len(test_cases),
+        "total": total_tests,
         "passed": passed,
-        "all_passed": (passed == len(test_cases)),
+        "all_passed": (passed == total_tests),
         "failures": failures
     }, exec_elapsed
