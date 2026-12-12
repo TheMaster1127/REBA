@@ -224,7 +224,7 @@ def run_pipeline(args):
                 session.log(f"\n[*] --- PASS {pass_counter}/{total_passes} (Helpers): {[text_funcs[a]['name'] for a in c_addrs]} ---")
                 ok, solved = reconstruct_chunk_with_autosplit(
                     f"chunk_{c_idx}", c_addrs, text_funcs, accumulated_headers + "\n#endif\n",
-                    ext, False, api_key, sandbox, session, chk_dir
+                    ext, False, api_key, sandbox, session, chk_dir, prior_files=extra_files
                 )
                 if not ok:
                     session.finalize("chunk_failed")
@@ -248,10 +248,13 @@ def run_pipeline(args):
                 chunks_preview = build_chunks_preview(extra_files, max_total_bytes=CHUNKS_PREVIEW_BYTES)
 
                 root_parts = [f"=== ROOT FUNCTION {text_funcs[a]['name']} (0x{a}) ===\n--- KUNA DECOMP ---\n{text_funcs[a]['decomp']}\n\n--- DISASM ---\n{text_funcs[a]['disasm']}\n" for a in root_addrs]
-                str_lines = [l for l in analysis.splitlines() if re.match(r'^\[0x[0-9a-fA-F]+\]', l)]
+                all_str_lines = [l for l in analysis.splitlines() if re.match(r'^\[0x[0-9a-fA-F]+\]', l)]
+                rodata_strs = [l for l in all_str_lines if re.search(r'\(\s*\.(?:rodata|data(?:\.rel\.ro)?)\b', l)]
+                other_strs = [l for l in all_str_lines if l not in set(rodata_strs)]
+                str_lines = (rodata_strs + other_strs)[:300]
                 root_analysis_content = (
                     f"=== TARGET METADATA ===\n" + "\n".join(analysis.splitlines()[:10]) + "\n\n"
-                    f"=== STRINGS ===\n" + "\n".join(str_lines[:100]) + "\n\n"
+                    f"=== STRINGS (.rodata/.data prioritized) ===\n" + "\n".join(str_lines) + "\n\n"
                     f"=== ALREADY SOLVED HELPER CHUNKS (`#include \"reba_chunks.h\"`) ===\n"
                     f"Available project files: {sorted(extra_files.keys())}\n"
                     f"The linker uses `-Wl,--allow-multiple-definition`. You can call helpers from `reba_chunks.h`,\n"
@@ -262,11 +265,12 @@ def run_pipeline(args):
                 )
                 root_system_prompt = (
                     "You are reconstructing the entry/main module of a program.\n"
-                    "1. Helper functions are compiled via `reba_chunks.h`, EXCEPT beware of helper chunks that are empty `{0}` stubs or fragile raw pointer-offset lifts (like `sub_8ed0` reconstructing gnulib `argp` structs)!\n"
+                    "1. Helper functions are compiled via `reba_chunks.h`, EXCEPT beware of helper chunks that are empty `{0}` stubs or fragile raw pointer-offset lifts (like `sub_8ed0` reconstructing gnulib `argp` structs—never rely on uninitialized `dat_XXXX` tables inside `sub_8ed0`!)!\n"
                     "2. TWO WAYS TO FIX BUGGY CHUNKS: (a) Override any buggy `sub_XXXX` as a NON-STATIC, NON-INLINE function in your `code` (linker uses `-Wl,--allow-multiple-definition`), OR (b) supply optional `\"file_patches\": {\"src/chunk_X.c\": \"full fixed file\", \"include/reba_chunks.h\": \"...\"}` in your candidate JSON.\n"
-                    "3. Look closely at `stdout_diff` and `stderr_diff` on failing tests—do NOT ignore 1-char capitalization differences (e.g. 'give' vs 'Give' in argp)!\n"
-                    "4. For shared globals (like `program_name` or `dat_d318`), declare `extern` if defined in `reba_chunks.h`.\n"
-                    "5. Keep internal reasoning concise (under 2,000 tokens). Provide 1 clean candidate with 1-5 compile commands.\n"
+                    "3. Look closely at `STRINGS`, `stdout_diff`, and `stderr_diff`. If system glibc `<argp.h>` prints mismatched text (e.g. `'Give'` vs lowercase `'give'`, backtick `` ` `` vs single quote `'`, or different option lists), implement exact CLI parsing (`getopt_long` / manual argv loop) and exact `--help`/`--usage`/`--version`/error strings directly in `main.c` instead of calling system `argp_parse()`!\n"
+                    "4. For shared globals (like `program_name` or `dat_d318`), declare `extern` if defined in `reba_chunks.h`. NEVER re-declare glibc symbols (`__errno_location`, `__ctype_*`, `hstrerror`, `gethostbyname`, `inet_ntop`, `__getdelim`, `argp_program_*`)—just `#include` standard headers (`<error.h>`, `<arpa/inet.h>`, `<netdb.h>`, `<errno.h>`, `<unistd.h>`, `<argp.h>`) and translate `__isoc23_sscanf`->`sscanf`, `__isoc23_strtol`->`strtol`.\n"
+                    "5. Supply ONLY full linking compiler commands (e.g. `gcc -O2 -D_GNU_SOURCE -o reba_out main.c`); NEVER pass `-c`.\n"
+                    "6. Keep internal reasoning concise (under 2,000 tokens). Provide 1 clean candidate with 1-5 compile commands.\n"
                     "Reply ONLY with JSON: {\"candidates\": [{\"code\": \"...\", \"compile_commands\": [\"...\"], \"file_patches\": {}}]}"
                 )
                 session.log(f"\n[*] --- FINAL PASS {total_passes}/{total_passes} (Root / main) ---")
@@ -402,7 +406,16 @@ def run_pipeline(args):
                 first_err = extract_safe_compiler_errors(results[0].get("err", "")).splitlines()[0] if results else "error"
                 record_attempt_memory(chk_dir, f"Compile FAILED: {first_err}")
                 next_reason = "All candidates failed compilation; feeding exact gcc errors back"
-                latest_feedback = f"Your last attempt FAILED compilation/linking:\n\n{err_samples}\n\nFix these exact errors (or revert to the CURRENT BEST ANCHOR CANDIDATE above and make a smaller fix). Reply JSON only."
+                failed_src_block = ""
+                if best_anchor is None and data.get("candidates"):
+                    prev_code = data["candidates"][0].get("code", "")
+                    if prev_code:
+                        failed_src_block = f"\n\nYour previous `main{ext}` that failed to compile:\n```c\n{prev_code}\n```"
+                latest_feedback = (
+                    f"Your last attempt FAILED compilation/linking:\n\n{err_samples}"
+                    f"{failed_src_block}\n\n"
+                    f"Fix these exact errors in that code (or revert to the CURRENT BEST ANCHOR CANDIDATE above and make a smaller fix). Reply JSON only."
+                )
                 continue
 
             if cached_suite_1 is None:
@@ -469,7 +482,7 @@ def run_pipeline(args):
                 if any(f.get("cand", {}).get("code") == 139 for f in res_fail["failures"]):
                     sigsegv_hint = (
                         "\nCRITICAL: Candidate CRASHED with SIGSEGV (rc=139)! "
-                        "A helper chunk (such as `sub_8ed0` in `chunk_5.c`) is likely dereferencing a wrong struct offset or NULL pointer! "
+                        "A helper chunk (such as `sub_8ed0` in `chunk_10.c`) is likely dereferencing a wrong struct offset or NULL pointer! "
                         "DO NOT call the crashing helper chunk—override it cleanly using standard `<argp.h>` / C logic in your `code` or replace it via `\"file_patches\"`!\n"
                     )
                 if not any_new_best and best_anchor is not None:

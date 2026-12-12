@@ -5,7 +5,7 @@ import hashlib
 import difflib
 import sys
 from pathlib import Path
-from src.config import MODEL
+from src.config import MODEL, TESTGEN_MAX_ATTEMPTS
 from src.tracker import SessionTracker
 from src.sandbox import SafeSandbox
 from src.api import chat_with_payload, parse_json_reply
@@ -117,7 +117,7 @@ def request_adversarial_tests(api_key: str, tester_context: str, session: Sessio
     messages = [{"role": "user", "content": user_prompt}]
     t_total0 = time.time()
     
-    for attempt in range(1, 4):
+    for attempt in range(1, TESTGEN_MAX_ATTEMPTS + 1):
         payload = {"model": MODEL, "messages": messages, "stream": False, "max_tokens": 8192}
         session.log_test_gen_request(iter_num, stage, attempt, payload, why)
         t_call0 = time.time()
@@ -129,7 +129,7 @@ def request_adversarial_tests(api_key: str, tester_context: str, session: Sessio
         if data and "tests" in data and isinstance(data["tests"], list) and len(data["tests"]) > 0:
             session.log_parsed_tests(iter_num, stage, data["tests"])
             return data["tests"], time.time() - t_total0
-        session.log(f"[!] Stage {stage} test generation JSON parse failed ({err}) (attempt {attempt}/3), retrying...")
+        session.log(f"[!] Stage {stage} test generation JSON parse failed ({err}) (attempt {attempt}/{TESTGEN_MAX_ATTEMPTS}), retrying...")
         messages = [
             {
                 "role": "user",
@@ -137,8 +137,8 @@ def request_adversarial_tests(api_key: str, tester_context: str, session: Sessio
             }
         ]
 
-    session.event(f"ITER_{iter_num:02d}_TESTGEN_FAIL_S{stage}", "Failed to parse JSON test suite after 3 attempts")
-    sys.exit(f"error: AI failed to produce valid JSON tests for Stage {stage} after 3 attempts.")
+    session.event(f"ITER_{iter_num:02d}_TESTGEN_FAIL_S{stage}", f"Failed to parse JSON test suite after {TESTGEN_MAX_ATTEMPTS} attempts")
+    sys.exit(f"error: AI failed to produce valid JSON tests for Stage {stage} after {TESTGEN_MAX_ATTEMPTS} attempts.")
 
 def run_differential_fuzz(orig_bin: Path, cand_bin: Path, test_cases: list, sandbox: SafeSandbox,
                           session: SessionTracker, iter_num: int, stage: int, cand_idx: int = 1):

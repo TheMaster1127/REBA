@@ -75,6 +75,7 @@ class SafeSandbox:
 
     def compile_object_check(self, compiler: str, files_dict: dict, target_c_rel: str) -> dict:
         t0 = time.time()
+        std_flag = ["-std=gnu11"] if compiler == "gcc" else []
         with tempfile.TemporaryDirectory() as tmp_run:
             tmp_path = Path(tmp_run)
             for rel, content in files_dict.items():
@@ -83,7 +84,7 @@ class SafeSandbox:
                 fp.write_text(content, encoding="utf-8")
                 
             bwrap_cmd = self._build_bwrap_cmd(tmp_run) + [
-                compiler, "-c", "-O2", "-fcommon", "-Iinclude", target_c_rel, "-o", "/tmp/work/check.o"
+                compiler, "-c", *std_flag, "-O2", "-fcommon", "-Iinclude", target_c_rel, "-o", "/tmp/work/check.o"
             ]
             try:
                 p = subprocess.run(
@@ -92,6 +93,25 @@ class SafeSandbox:
                 )
                 undef_syms = []
                 if p.returncode == 0 and (tmp_path / "check.o").exists():
+                    other_srcs = sorted(
+                        rel for rel in files_dict
+                        if rel != target_c_rel and rel.endswith((".c", ".cpp", ".cc"))
+                    )
+                    if other_srcs:
+                        cross_cmd = self._build_bwrap_cmd(tmp_run) + [
+                            compiler, "-fsyntax-only", *std_flag, "-fcommon", "-Iinclude", *other_srcs
+                        ]
+                        p_cross = subprocess.run(
+                            cross_cmd, capture_output=True, timeout=self.compile_timeout,
+                            preexec_fn=lambda: self._set_resource_limits(self.compile_timeout)
+                        )
+                        if p_cross.returncode != 0:
+                            return {
+                                "ok": False,
+                                "stderr": "Cross-chunk header conflict with earlier chunk(s):\n" + p_cross.stderr.decode("utf-8", errors="replace"),
+                                "undef_syms": [],
+                                "compile_ms": round((time.time() - t0) * 1000.0, 2)
+                            }
                     nm_cmd = self._build_bwrap_cmd(tmp_run) + ["nm", "-u", "--format=just-symbols", "/tmp/work/check.o"]
                     p_nm = subprocess.run(nm_cmd, capture_output=True, timeout=10)
                     if p_nm.returncode == 0:
@@ -126,11 +146,16 @@ class SafeSandbox:
             
             if extra_c_paths:
                 compiler_bin = cmd_tokens[0]
-                rest_tokens = cmd_tokens[1:]
+                extra_names = set(extra_c_paths) | {Path(p).name for p in extra_c_paths}
+                rest_tokens = [
+                    t for t in cmd_tokens[1:]
+                    if t != main_src_name and t not in extra_names and not t.startswith("src/")
+                ]
                 extra_flags = [
                     "-Iinclude", "-fcommon", "-Wl,--allow-multiple-definition"
                 ] if "rustc" not in compiler_bin else ["-Iinclude"]
-                cmd_tokens = [compiler_bin] + extra_flags + extra_c_paths + rest_tokens
+                extra_flags = [f for f in extra_flags if f not in rest_tokens]
+                cmd_tokens = [compiler_bin] + extra_flags + [main_src_name] + extra_c_paths + rest_tokens
 
             bwrap_cmd = self._build_bwrap_cmd(tmp_run) + cmd_tokens
             

@@ -1,6 +1,7 @@
 import sys
 import json
 import re
+import shlex
 import time
 import urllib.request
 import urllib.error
@@ -130,6 +131,13 @@ def _check_source_cheat(idx: int, code: str, cmds: list) -> str | None:
             return f"candidate {idx} cmd uses forbidden --oformat flag; compile normal C/C++/Rust code"
         if re.search(r'&&|\|\||[;|`]|\$\(', cmd):
             return f"candidate {idx} cmd contains shell chaining/command substitution; supply a single compiler command only"
+        try:
+            toks = shlex.split(cmd)
+        except ValueError:
+            toks = cmd.split()
+        for tok in toks:
+            if tok in ("-c", "-S", "-E"):
+                return f"candidate {idx} cmd uses '{tok}' (compile-only); supply a single compiler command that links a complete executable binary (e.g. -o reba_out)"
 
     if re.search(r'0x7f\s*,\s*0x45\s*,\s*0x4c\s*,\s*0x46', code, re.IGNORECASE):
         return f"candidate {idx} embeds raw ELF binary header bytes; reconstruct actual logic in C/C++/Rust"

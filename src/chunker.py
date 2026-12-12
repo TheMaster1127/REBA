@@ -15,7 +15,10 @@ STD_HEADER_POISON_SYMS = {
     "argp_err_exit_status", "argp_parse", "argp_help", "argp_state_help",
     "argp_error", "argp_failure", "argp_usage",
     "program_invocation_name", "program_invocation_short_name",
-    "optind", "optarg", "opterr", "optopt", "errno", "stdin", "stdout", "stderr"
+    "optind", "optarg", "opterr", "optopt", "errno", "stdin", "stdout", "stderr",
+    "__ctype_tolower_loc", "__ctype_toupper_loc", "__ctype_b_loc",
+    "__errno_location", "__isoc23_sscanf", "__isoc23_strtol",
+    "hstrerror", "gethostbyname", "inet_ntop", "__getdelim"
 }
 
 def strip_c_comments(text: str) -> str:
@@ -47,7 +50,7 @@ def check_chunk_link_hygiene(header: str, existing_headers: str, undef_syms: lis
         if is_var_decl or is_fnptr_decl or is_fn_decl:
             return (
                 f"Header `header` illegally re-declares standard system symbol `{sym}`! "
-                f"NEVER put standard libc/POSIX/argp declarations in `header`—just `#include <argp.h>` / `<errno.h>` / `<unistd.h>` inside `code`."
+                f"NEVER put standard libc/POSIX/argp declarations in `header`—just `#include <argp.h>` / `<ctype.h>` / `<errno.h>` / `<unistd.h>` inside `code`."
             )
     return None
 
@@ -122,7 +125,7 @@ def _build_chunk_payload_parts(chunk_addrs: list, text_funcs: dict, include_disa
 def reconstruct_chunk_with_autosplit(chunk_label: str, chunk_addrs: list, text_funcs: dict,
                                      existing_headers: str, ext: str, is_aux_audit: bool,
                                      api_key: str, sandbox: SafeSandbox, session: SessionTracker,
-                                     chk_dir: Path, depth: int = 0) -> tuple[bool, list]:
+                                     chk_dir: Path, depth: int = 0, prior_files: dict = None) -> tuple[bool, list]:
     compiler = "g++" if ext == ".cpp" else "gcc"
     addrs_signature = json.dumps(chunk_addrs)
     
@@ -138,14 +141,17 @@ def reconstruct_chunk_with_autosplit(chunk_label: str, chunk_addrs: list, text_f
         mid = len(chunk_addrs) // 2
         ok1, res1 = reconstruct_chunk_with_autosplit(
             f"{chunk_label}a", chunk_addrs[:mid], text_funcs, existing_headers,
-            ext, is_aux_audit, api_key, sandbox, session, chk_dir, depth + 1
+            ext, is_aux_audit, api_key, sandbox, session, chk_dir, depth + 1, prior_files=prior_files
         )
         if not ok1:
             return False, []
         updated_hdr = existing_headers + "\n" + "\n".join(h for _, h, _ in res1)
+        updated_prior = dict(prior_files or {})
+        for l1, _, c1 in res1:
+            updated_prior[f"src/{l1}{ext}"] = c1
         ok2, res2 = reconstruct_chunk_with_autosplit(
             f"{chunk_label}b", chunk_addrs[mid:], text_funcs, updated_hdr,
-            ext, is_aux_audit, api_key, sandbox, session, chk_dir, depth + 1
+            ext, is_aux_audit, api_key, sandbox, session, chk_dir, depth + 1, prior_files=updated_prior
         )
         return (ok2, res1 + res2) if ok2 else (False, [])
 
@@ -156,17 +162,17 @@ def reconstruct_chunk_with_autosplit(chunk_label: str, chunk_addrs: list, text_f
     if addrs_match and cached_code_file.exists() and cached_hdr_file.exists():
         code = cached_code_file.read_text(encoding="utf-8")
         header = cached_hdr_file.read_text(encoding="utf-8")
-        temp_files = {
-            "include/reba_chunks.h": existing_headers + "\n" + header,
-            f"src/{chunk_label}{ext}": code
-        }
+        temp_files = dict(prior_files or {})
+        temp_files["include/reba_chunks.h"] = existing_headers + "\n" + header
+        temp_files[f"src/{chunk_label}{ext}"] = code
         chk = sandbox.compile_object_check(compiler, temp_files, f"src/{chunk_label}{ext}")
         hygiene_err = check_chunk_link_hygiene(header, existing_headers, chk.get("undef_syms", []), depth) if (chk["ok"] and not is_aux_audit) else None
         if chk["ok"] and not hygiene_err:
             session.log(f"    [+] RESUMING: {chunk_label} verified from checkpoint! (0 API calls, compile {chk['compile_ms']:.0f}ms)")
             return True, [(chunk_label, header, code)]
         else:
-            session.log(f"    [!] Cached {chunk_label} failed re-check ({hygiene_err or 'compile error'}). Re-solving...")
+            err_preview = (hygiene_err or extract_safe_compiler_errors(chk["stderr"])).splitlines()[0]
+            session.log(f"    [!] Cached {chunk_label} failed re-check ({err_preview}). Re-solving...")
 
     memory_hints = load_compiler_memory_hints(chk_dir)
     include_disasm = True
@@ -190,18 +196,18 @@ def reconstruct_chunk_with_autosplit(chunk_label: str, chunk_addrs: list, text_f
             )
         else:
             return (
-                "You are reconstructing a module of helper functions.\n"
+                "You are reconstructing a module of helper functions (must compile cleanly under `-std=gnu11`).\n"
                 "CRITICAL LINKING & NAMING RULES:\n"
                 f"1. Implement EVERY function listed using its EXACT canonical name: {', '.join(exp_names)}.\n"
-                "2. Inside function bodies, write CLEAN C with meaningful local variable names.\n"
+                "2. Inside function bodies, write CLEAN C (`#include <stdbool.h>` if using `bool`) with meaningful local variable names.\n"
                 "3. ONLY call standard libc/POSIX functions OR functions declared in `reba_chunks.h` (or in this chunk).\n"
                 "4. NEVER leave dangling `extern dat_XXXX;` references! Either define/initialize constants or use standard C/libc idioms.\n"
-                "5. NEVER re-declare standard system symbols (`argp_*`, `optind`, `errno`) in `header`—just `#include` standard headers.\n"
-                f"6. Make all functions NON-STATIC.{concise_rule}\n\n"
+                "5. NEVER re-declare standard system/glibc symbols (`argp_*`, `optind`, `errno`, `__ctype_*`, `hstrerror`, `gethostbyname`, `inet_ntop`, `__getdelim`) in `header`—just `#include` standard headers (if implementing `argp_state_help` / `argp_error` alongside `<argp.h>`, match `<argp.h>` exact qualifiers like `const struct argp_state *`).\n"
+                f"6. Make all functions NON-STATIC and keep signatures 100% consistent with `reba_chunks.h`.{concise_rule}\n\n"
                 f"Already-solved headers (`include/reba_chunks.h`):\n```c\n{existing_headers}\n```\n\n"
                 + memory_hints + "\n"
                 "Reply ONLY with JSON:\n"
-                "{\n  \"skip\": false,\n  \"header\": \"long sub_1280(const char *s, int n);\",\n  \"code\": \"#include <stdio.h>\\n#include <stdlib.h>\\n#include \\\"reba_chunks.h\\\"\\n\\nlong sub_1280(...) { ... }\"\n}\n\n"
+                "{\n  \"skip\": false,\n  \"header\": \"long sub_1280(const char *s, int n);\",\n  \"code\": \"#include <stdio.h>\\n#include <stdlib.h>\\n#include <stdbool.h>\\n#include \\\"reba_chunks.h\\\"\\n\\nlong sub_1280(...) { ... }\"\n}\n\n"
                 + "\n".join(parts)
             )
 
@@ -215,22 +221,28 @@ def reconstruct_chunk_with_autosplit(chunk_label: str, chunk_addrs: list, text_f
         try:
             resp = chat_with_payload(api_key, payload)
         except PromptTooLongError:
+            if len(messages) > 1:
+                session.log(f"    [!] {chunk_label} retry history exceeded context limit — trimming old retries...")
+                messages = [messages[0]]
+                continue
             session.log(f"    [!] {chunk_label} prompt exceeded context window length!")
             if len(chunk_addrs) > 1 and depth < 4:
                 mid = len(chunk_addrs) // 2
                 session.log(f"    [*] Auto-splitting {chunk_label} ({len(chunk_addrs)} funcs -> {mid} + {len(chunk_addrs)-mid})...")
                 ok1, res1 = reconstruct_chunk_with_autosplit(
                     f"{chunk_label}a", chunk_addrs[:mid], text_funcs, existing_headers,
-                    ext, is_aux_audit, api_key, sandbox, session, chk_dir, depth + 1
+                    ext, is_aux_audit, api_key, sandbox, session, chk_dir, depth + 1, prior_files=prior_files
                 )
                 if not ok1:
                     return False, []
                 updated_hdr = existing_headers
-                for _, h, _ in res1:
+                updated_prior = dict(prior_files or {})
+                for l1, h, c1 in res1:
                     updated_hdr += f"\n{h}\n"
+                    updated_prior[f"src/{l1}{ext}"] = c1
                 ok2, res2 = reconstruct_chunk_with_autosplit(
                     f"{chunk_label}b", chunk_addrs[mid:], text_funcs, updated_hdr,
-                    ext, is_aux_audit, api_key, sandbox, session, chk_dir, depth + 1
+                    ext, is_aux_audit, api_key, sandbox, session, chk_dir, depth + 1, prior_files=updated_prior
                 )
                 if not ok2:
                     return False, []
@@ -260,16 +272,18 @@ def reconstruct_chunk_with_autosplit(chunk_label: str, chunk_addrs: list, text_f
                 session.log(f"    [*] Auto-splitting {chunk_label} into two smaller chunks ({mid} + {len(chunk_addrs)-mid} funcs)...")
                 ok1, res1 = reconstruct_chunk_with_autosplit(
                     f"{chunk_label}a", chunk_addrs[:mid], text_funcs, existing_headers,
-                    ext, is_aux_audit, api_key, sandbox, session, chk_dir, depth + 1
+                    ext, is_aux_audit, api_key, sandbox, session, chk_dir, depth + 1, prior_files=prior_files
                 )
                 if not ok1:
                     return False, []
                 updated_hdr = existing_headers
-                for _, h, _ in res1:
+                updated_prior = dict(prior_files or {})
+                for l1, h, c1 in res1:
                     updated_hdr += f"\n{h}\n"
+                    updated_prior[f"src/{l1}{ext}"] = c1
                 ok2, res2 = reconstruct_chunk_with_autosplit(
                     f"{chunk_label}b", chunk_addrs[mid:], text_funcs, updated_hdr,
-                    ext, is_aux_audit, api_key, sandbox, session, chk_dir, depth + 1
+                    ext, is_aux_audit, api_key, sandbox, session, chk_dir, depth + 1, prior_files=updated_prior
                 )
                 if not ok2:
                     return False, []
@@ -306,10 +320,9 @@ def reconstruct_chunk_with_autosplit(chunk_label: str, chunk_addrs: list, text_f
             session.log(f"    [!] {chunk_label} returned empty code, retrying...")
             continue
 
-        temp_files = {
-            "include/reba_chunks.h": existing_headers + "\n" + header,
-            f"src/{chunk_label}{ext}": code
-        }
+        temp_files = dict(prior_files or {})
+        temp_files["include/reba_chunks.h"] = existing_headers + "\n" + header
+        temp_files[f"src/{chunk_label}{ext}"] = code
         chk = sandbox.compile_object_check(compiler, temp_files, f"src/{chunk_label}{ext}")
         hygiene_err = check_chunk_link_hygiene(header, existing_headers, chk.get("undef_syms", []), depth) if (chk["ok"] and not is_aux_audit) else None
         session.log_chunk_step(chunk_label, attempt, payload, resp, elapsed, header, code)
@@ -326,6 +339,8 @@ def reconstruct_chunk_with_autosplit(chunk_label: str, chunk_addrs: list, text_f
             record_compiler_error(chk_dir, err_msg)
             messages.append({"role": "assistant", "content": reply})
             messages.append({"role": "user", "content": f"Compile/Link check failed:\n{err_msg}\nFix it and reply with JSON only."})
+            if len(messages) > 5:
+                messages = [messages[0]] + messages[-4:]
 
     session.log(f"[!] {chunk_label} failed after {CHUNK_MAX_ATTEMPTS} attempts.")
     return False, []

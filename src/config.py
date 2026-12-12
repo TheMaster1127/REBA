@@ -24,17 +24,18 @@ if BACKEND == "local":
     MAX_ANALYSIS_BYTES  = 180_000        # Clean chunking boundary for 128K local context
     MAX_CHUNK_BYTES     = 64_000         # Bytes per helper chunk
     MAX_FUNCS_PER_CHUNK = 8              # Max functions per chunk
-    CHUNKS_PREVIEW_BYTES = 30_000
+    CHUNKS_PREVIEW_BYTES = 120_000       # Lets main() see all helper chunks inside 128K context
     API_TIMEOUT_S       = 1800
 
     # Limitless local gates (no cloud cost limits; Ctrl+C saves closest_winner anytime)
     MAX_FUNC_DISASM_BYTES   = 5_000_000
     MAX_FUNC_DECOMP_BYTES   = 2_000_000
     MAX_TOTAL_ANALYSIS_CAP  = 50_000_000
-    CHUNK_MAX_ATTEMPTS      = 15
-    MAX_HISTORY             = 10
+    CHUNK_MAX_ATTEMPTS      = 9999
+    MAX_HISTORY             = 8
     MAX_ITERATIONS          = 9999
-    MAX_FORMAT_RETRIES      = 6
+    MAX_FORMAT_RETRIES      = 999
+    TESTGEN_MAX_ATTEMPTS    = 50
 else:
     API_URL             = os.environ.get("REBA_API_URL", "https://api.deepseek.com/chat/completions")
     DEFAULT_MODEL       = "deepseek-flash"   # "deepseek-flash" or "deepseek-v4-pro"
@@ -53,6 +54,7 @@ else:
     MAX_HISTORY             = 8
     MAX_ITERATIONS          = 10
     MAX_FORMAT_RETRIES      = 3
+    TESTGEN_MAX_ATTEMPTS    = 3
 
 MODEL               = os.environ.get("REBA_MODEL", DEFAULT_MODEL)
 COMPILERS           = ("gcc", "g++", "clang", "clang++", "cc", "rustc")
